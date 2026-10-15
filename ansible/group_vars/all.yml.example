@@ -62,7 +62,7 @@ inference_gateway_models:
 #     model: "deepseek/deepseek-v4"
 #     api_key: "<key>"
 
-# litellm's debug stream, prompts included: a debugging aid, not an audit trail (Phase 7 owns the sink).
+# litellm's debug stream, prompts included: a debugging aid, not an audit trail (Phase 6 owns the sink).
 inference_gateway_debug_logging: false
 
 # L7 egress proxy: the agent zone's only way out, under an allowlist. Off: no web egress at all.
