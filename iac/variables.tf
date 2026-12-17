@@ -65,7 +65,7 @@ variable "vm_config" {
     cpu_cores         = optional(number, 8)
     cpu_type          = optional(string, "host")
     memory_mb         = optional(number, 8192)
-    disk_size_gb      = optional(number, 40)
+    disk_size_gb      = optional(number, 80)
     disk_datastore_id = optional(string, "local-lvm")
     disk_interface    = optional(string, "scsi0")
     disk_ssd          = optional(bool, true)
@@ -73,18 +73,13 @@ variable "vm_config" {
     disk_discard      = optional(string, "on")
     disk_backup       = optional(bool, true)
     disk_file_format  = optional(string, "raw")
-    # Dedicated XFS reflink disk for microsandbox (/home/<sandbox_user>/.microsandbox); 0 disables it.
-    msb_disk_size_gb      = optional(number, 60)
-    msb_disk_datastore_id = optional(string)
-    msb_disk_interface    = optional(string, "scsi1")
-    msb_disk_backup       = optional(bool, false)
-    machine_type          = optional(string, "q35")
-    bios                  = optional(string, "ovmf")
-    vga_type              = optional(string, "virtio")
-    keyboard_layout       = optional(string, "fr")
-    rng_source            = optional(string, "/dev/urandom")
-    start_on_boot         = optional(bool, true)
-    tags                  = optional(list(string), ["ai-sre-agent", "opentofu"])
+    machine_type      = optional(string, "q35")
+    bios              = optional(string, "ovmf")
+    vga_type          = optional(string, "virtio")
+    keyboard_layout   = optional(string, "fr")
+    rng_source        = optional(string, "/dev/urandom")
+    start_on_boot     = optional(bool, true)
+    tags              = optional(list(string), ["ai-sre-agent", "opentofu"])
     pci_devices = optional(list(object({
       device   = optional(string)
       id       = optional(string)
@@ -106,16 +101,6 @@ variable "vm_config" {
     }))
   }))
   description = "Map of VM configurations: key = VM name, value = VM settings (node, resources, disk options, network interfaces, PCI devices). No default: the target topology is deployment-specific and belongs in terraform.tfvars."
-
-  validation {
-    condition     = alltrue([for vm in values(var.vm_config) : vm.msb_disk_size_gb >= 0])
-    error_message = "msb_disk_size_gb must be >= 0."
-  }
-
-  validation {
-    condition     = alltrue([for vm in values(var.vm_config) : vm.msb_disk_size_gb == 0 || vm.msb_disk_interface != vm.disk_interface])
-    error_message = "msb_disk_interface must differ from disk_interface."
-  }
 }
 
 # VM Cloud-Init & access

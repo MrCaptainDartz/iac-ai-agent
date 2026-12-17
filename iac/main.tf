@@ -94,22 +94,6 @@ resource "proxmox_virtual_environment_vm" "ubuntu_vm" {
     file_format  = each.value.disk_file_format
   }
 
-  # Dedicated XFS reflink disk for microsandbox (/home/<sandbox_user>/.microsandbox).
-  dynamic "disk" {
-    for_each = each.value.msb_disk_size_gb > 0 ? [1] : []
-    content {
-      datastore_id = coalesce(each.value.msb_disk_datastore_id, each.value.disk_datastore_id)
-      interface    = each.value.msb_disk_interface
-      size         = each.value.msb_disk_size_gb
-      discard      = each.value.disk_discard
-      ssd          = each.value.disk_ssd
-      iothread     = each.value.disk_iothread
-      backup       = each.value.msb_disk_backup
-      file_format  = each.value.disk_file_format
-      serial       = "sre-msb"
-    }
-  }
-
   # Dynamic network interfaces
   dynamic "network_device" {
     for_each = each.value.network_interfaces

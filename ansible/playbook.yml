@@ -170,9 +170,6 @@
     - role: webhook_bridge
       when: webhook_bridge_enabled | default(false)
       tags: [webhook_bridge]
-    - role: alloy
-      when: alloy_enabled | default(false)
-      tags: [alloy, observability]
 
   post_tasks:
     - name: Check if a reboot is required

@@ -80,14 +80,10 @@ sre_observability_grafana_url: ""
 sre_observability_grafana_token_src: "{{ inventory_dir }}/../files/grafana.token"
 sre_observability_loki_url: ""
 
-# Allow Telegram Bot API egress (for future agent gateway)
-sre_sandbox_telegram_enabled: false
-
 # Optional extra public HTTPS hosts or suffixes
 sre_sandbox_allow_hosts: []
 #  - "*.kubernetes.io"
 #  - "docs.k3s.io"
-#  - "raw.githubusercontent.com"
 
 # Enable when any declared forge/observability host resolves to RFC1918 space
 sre_sandbox_allow_private_dns: false
@@ -105,8 +101,3 @@ webhook_bridge_allow_cidrs: []
 webhook_bridge_token_src: "{{ playbook_dir }}/output/webhook-bridge.token"
 webhook_bridge_upstream_port: 8091
 webhook_bridge_upstream_path: "/webhook/alertmanager"
-
-# Optional Grafana Alloy log shipper (host journald -> Loki push)
-alloy_enabled: false
-alloy_loki_url: ""
-# alloy_loki_url: "https://loki.example.com/loki/api/v1/push"

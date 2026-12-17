@@ -1,5 +1,5 @@
 ---
-# Install pinned msb/libkrunfw, mount XFS reflink storage, stage tokens/skills, and deploy the helper/unit.
+# Install pinned msb/libkrunfw, stage tokens/skills, and deploy the sandbox helper and systemd unit.
 
 - name: Assert architecture and sandbox name are valid
   ansible.builtin.assert:
@@ -45,11 +45,6 @@
     - { path: "{{ sre_sandbox_config_dir }}", group: "{{ sre_sandbox_user }}", mode: '0750' }
     - { path: "{{ sre_sandbox_tokens_dir }}", group: "{{ sre_sandbox_user }}", mode: '0750' }
     - { path: "{{ sre_sandbox_skills_dir }}", group: root, mode: '0755' }
-
-- name: Remove legacy sandbox.json if upgrading an existing VM
-  ansible.builtin.file:
-    path: "{{ sre_sandbox_config_dir }}/sandbox.json"
-    state: absent
 
 - name: Seed read-only skills directory README if absent
   ansible.builtin.copy:
@@ -241,62 +236,6 @@
     owner: root
     group: root
     mode: '0644'
-
-# --- Dedicated XFS reflink disk for ~/.microsandbox ---
-
-- name: Locate dedicated microsandbox disk by QEMU serial
-  ansible.builtin.shell:
-    executable: /bin/bash
-    cmd: "lsblk -dnpo NAME,SERIAL | awk -v s={{ sre_sandbox_msb_disk_label | quote }} '$2 == s { print $1; exit }'"
-  register: sre_msb_disk
-  changed_when: false
-
-- name: Format, mount, and verify XFS reflink disk for microsandbox
-  when: (sre_msb_disk.stdout | default('') | trim) | length > 0
-  block:
-    - name: Install xfsprogs
-      ansible.builtin.apt:
-        name: xfsprogs
-        state: present
-        update_cache: true
-        cache_valid_time: 3600
-
-    - name: Format dedicated disk as XFS with reflink when unformatted
-      ansible.builtin.shell:
-        executable: /bin/bash
-        cmd: |
-          set -euo pipefail
-          dev={{ (sre_msb_disk.stdout | trim) | quote }}
-          mp={{ sre_sandbox_msb_home | quote }}
-          if ! mountpoint -q "$mp" && [ -d "$mp" ] && [ -n "$(ls -A "$mp")" ]; then
-            echo "Refusing to mount $dev over non-empty $mp (rebuild VM to switch storage)" >&2
-            exit 1
-          fi
-          fstype="$(blkid -o value -s TYPE "$dev" 2>/dev/null || true)"
-          if [ -z "$fstype" ]; then
-            mkfs.xfs -m reflink=1,crc=1 -L {{ sre_sandbox_msb_disk_label | quote }} "$dev"
-            udevadm settle
-            echo FORMATTED
-          elif [ "$fstype" != "xfs" ]; then
-            echo "Refusing to overwrite existing $fstype filesystem on $dev" >&2
-            exit 1
-          fi
-      register: sre_msb_disk_mkfs
-      changed_when: "'FORMATTED' in sre_msb_disk_mkfs.stdout"
-
-    - name: Mount XFS reflink disk on ~/.microsandbox
-      ansible.posix.mount:
-        path: "{{ sre_sandbox_msb_home }}"
-        src: "LABEL={{ sre_sandbox_msb_disk_label }}"
-        fstype: xfs
-        opts: defaults,noatime,discard
-        state: mounted
-
-    - name: Verify XFS reflink is enabled
-      ansible.builtin.shell:
-        executable: /bin/bash
-        cmd: "xfs_info {{ sre_sandbox_msb_home | quote }} | grep -q 'reflink=1'"
-      changed_when: false
 
 - name: Ensure ~/.microsandbox ownership and restricted permissions
   ansible.builtin.file:

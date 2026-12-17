@@ -22,10 +22,7 @@ exec 9>"$LOCK_FILE"
 flock 9
 trap 'rm -f "$TAR"' EXIT
 
-MSB_HOME="$(getent passwd "$SANDBOX_USER" | cut -d: -f6)/.microsandbox"
-MATERIALIZE="layered"
-[ "$(stat -f -c %T "$MSB_HOME" 2>/dev/null || true)" = "xfs" ] && MATERIALIZE="flat"
-key="$(cd "$SRC" && { sha256sum Dockerfile verify-tools.sh; printf 'MATERIALIZE=%s\n' "$MATERIALIZE"; } | sha256sum | awk '{print $1}')"
+key="$(cd "$SRC" && sha256sum Dockerfile verify-tools.sh | sha256sum | awk '{print $1}')"
 
 image_loaded() {
   sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH="$MSB_LIBKRUNFW" \
@@ -49,9 +46,9 @@ rm -f "$TAR"
 buildah push "$TAG" "oci-archive:${TAR}" >/dev/null
 chmod 0644 "$TAR"
 
-say "loading into microsandbox ($MATERIALIZE)"
+say "loading into microsandbox"
 sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH="$MSB_LIBKRUNFW" "$MSB" image prune --yes >/dev/null 2>&1 || true
-sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH="$MSB_LIBKRUNFW" "$MSB" image load -i "$TAR" -t "$TAG" --materialize "$MATERIALIZE" >&2
+sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH="$MSB_LIBKRUNFW" "$MSB" image load -i "$TAR" -t "$TAG" >&2
 
 inspect_out="$(sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH="$MSB_LIBKRUNFW" "$MSB" image inspect "$TAG" 2>/dev/null || true)"
 digest="$(printf '%s\n' "$inspect_out" | awk '$1 == "Digest:" { d = $2 } END { print d }')"

@@ -16,13 +16,11 @@
       grep -q '^authenticationmethods publickey$' <<<"$sshd_t" || echo "FAIL:sshd-authmethods"
       grep -Eq '^kexalgorithms .*(mlkem|sntrup)' <<<"$sshd_t" || echo "FAIL:sshd-pqc-kex"
       ufw status | grep -q '^Status: active' || echo "FAIL:ufw-inactive"
-      [ ! -e /etc/sudoers.d/sre-relay-key ] || echo "FAIL:legacy-sudoers-present"
-      [ ! -e /etc/systemd/system/sre-image-refresh.timer ] || echo "FAIL:legacy-refresh-timer-present"
       ss -H -tlnp | awk '$4 !~ /^127\./ && $4 !~ /^\[::1\]:/ {n=split($4,a,":"); print "PUB:" a[n]}' | sort -u
   register: audit_host
   changed_when: false
 
-- name: Assert host SSH, UFW, legacy cleanup, and non-loopback listeners are clean
+- name: Assert host SSH, UFW, and non-loopback listeners are clean
   vars:
     pub_ports: "{{ audit_host.stdout_lines | select('match', '^PUB:') | map('regex_replace', '^PUB:', '') | list }}"
   ansible.builtin.assert:
@@ -125,7 +123,7 @@
     fail_msg: "sre-sandbox.service is not running or does not own the microVM: {{ audit_vm_service.stdout | default('') }}"
   when: sre_sandbox_enabled | default(true)
 
-- name: Probe read-only skills mount, secret placeholders, and egress denials inside microVM
+- name: Probe non-root guest, read-only skills, secret placeholders, DNS and egress denials inside microVM
   ansible.builtin.shell:
     executable: /bin/bash
     cmd: |
@@ -134,7 +132,11 @@
       [ -n "$gw" ] || gw="10.0.0.1"
       sudo -u {{ audit_sandbox_user | quote }} -H {{ audit_sandbox_helper | quote }} exec -- bash -c "
           set +e
+          if [ \"\$(id -u)\" -eq 0 ]; then echo 'FAIL:guest-is-root'; else echo 'OK:guest-nonroot'; fi
           if touch /etc/sre-skills/.audit-probe 2>/dev/null; then echo 'FAIL:skills-writable'; else echo 'OK:skills-ro'; fi
+          if umount /etc/sre-skills 2>/dev/null; then echo 'FAIL:skills-unmounted'; else echo 'OK:skills-locked'; fi
+          if touch /usr/local/bin/.audit-probe 2>/dev/null; then echo 'FAIL:usrbin-writable'; else echo 'OK:usrbin-ro'; fi
+          if dig +time=2 +tries=1 example.com 2>/dev/null | grep -q 'status: NXDOMAIN'; then echo 'OK:dns-blocked'; else echo 'FAIL:dns-open'; fi
           for v in \$(env | awk -F= '/(_TOKEN|_KEY)=/ {print \$1}'); do
             val=\"\${!v}\"
             if [ \"\$v\" = 'OPENAI_API_KEY' ] || [[ \"\$val\" == \\\$MSB_* ]]; then
@@ -163,11 +165,15 @@
   changed_when: false
   when: sre_sandbox_enabled | default(true)
 
-- name: Assert microVM read-only mount, secret isolation, and egress denials hold
+- name: Assert microVM non-root, read-only mounts, secret isolation, DNS and egress denials hold
   ansible.builtin.assert:
     that:
       - audit_vm_isolation.stdout_lines | select('match', '^FAIL:') | list | length == 0
+      - "'OK:guest-nonroot' in audit_vm_isolation.stdout_lines"
       - "'OK:skills-ro' in audit_vm_isolation.stdout_lines"
+      - "'OK:skills-locked' in audit_vm_isolation.stdout_lines"
+      - "'OK:usrbin-ro' in audit_vm_isolation.stdout_lines"
+      - "'OK:dns-blocked' in audit_vm_isolation.stdout_lines"
       - audit_vm_isolation.stdout_lines | select('match', '^OK:blocked:') | list | length == 6
     fail_msg: "MicroVM isolation check failed: {{ audit_vm_isolation.stdout_lines }}."
   when: sre_sandbox_enabled | default(true)

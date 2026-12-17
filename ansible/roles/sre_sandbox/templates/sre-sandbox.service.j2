@@ -4,7 +4,6 @@ Description=Persistent SRE Agent microVM ({{ sre_sandbox_name }})
 After=network-online.target{% if inference_gateway_enabled | default(true) %} {{ inference_gateway_service_name | default('inference-gateway') }}.service{% endif %}{% if k8s_broker_enabled | default(false) %} {{ k8s_broker_service_name | default('k8s-broker') }}.service{% endif %}{% if git_broker_enabled | default(false) %} {{ git_broker_service_name | default('git-broker-ssh') }}.service{% endif %}
 
 Wants=network-online.target
-RequiresMountsFor={{ sre_sandbox_msb_home }}
 
 [Service]
 Type=oneshot

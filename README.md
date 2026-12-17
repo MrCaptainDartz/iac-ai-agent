@@ -16,15 +16,14 @@ Each host boundary runs under a dedicated Linux account so no single component h
 ```text
 Alertmanager (LAN) ──▶ webhook-bridge (CIDR + Bearer auth) ──────────────────────┐
                                                                                  ▼
-Proxmox VE VM (Ubuntu 26.04, /dev/kvm, XFS reflink disk, ECDSA P-384 + PQC SSH)
+Proxmox VE VM (Ubuntu 26.04, /dev/kvm, ECDSA P-384 + PQC SSH)
 ├── infer-gateway   Loopback LiteLLM proxy (holds LLM provider keys, route-restricted)
 ├── k8s-broker      Loopback read-only kubectl proxy (holds cluster ServiceAccount)
 ├── git-broker      Loopback multi-forge SSH relay (holds forge bot keys, 1 key/repo)
-├── alloy (opt.)    Ships host journald logs to Loki
-└── sre             Persistent KVM microVM managed by systemd (default-deny egress)
+└── sre             Persistent non-root KVM microVM managed by systemd (default-deny egress)
                     ├── Loopback brokers: LLM gateway, K8s RO, Git SSH
                     ├── Host-substituted HTTPS tokens: Forge API/LFS, Grafana Viewer
-                    └── Direct allowlisted HTTPS: Prometheus, Loki RO, docs / Telegram
+                    └── Direct allowlisted HTTPS: Prometheus, Loki RO, docs
 ```
 
 ---

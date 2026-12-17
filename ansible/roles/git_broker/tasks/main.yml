@@ -65,18 +65,6 @@
     - { path: "{{ git_broker_sandbox_ssh_dir | dirname }}", owner: "{{ git_broker_sandbox_user }}", group: "{{ git_broker_sandbox_user }}", mode: '0700' }
     - { path: "{{ git_broker_sandbox_ssh_dir }}", owner: "{{ git_broker_sandbox_user }}", group: "{{ git_broker_sandbox_user }}", mode: '0700' }
 
-- name: Remove legacy sudoers helper if upgrading an existing VM
-  ansible.builtin.file:
-    path: "{{ item }}"
-    state: absent
-  loop:
-    - /etc/sudoers.d/sre-relay-key
-    - /usr/local/sbin/sre-relay-key
-    - "{{ git_broker_config_dir }}/sessions"
-    - "{{ git_broker_config_dir }}/forges"
-    - /etc/sre/forges.detail
-    - /etc/sre/relay_known_hosts
-
 - name: Deploy relay script, sshd config, and systemd unit
   ansible.builtin.template:
     src: "{{ item.src }}"
@@ -211,9 +199,9 @@
             HostName host.microsandbox.internal
             Port {{ git_broker_ssh_port }}
             User {{ git_broker_user }}
-            IdentityFile /root/.ssh/id_{{ r.slug }}
+            IdentityFile /home/{{ sre_sandbox_guest_user | default('agent') }}/.ssh/id_{{ r.slug }}
             IdentitiesOnly yes
-            UserKnownHostsFile /root/.ssh/known_hosts
+            UserKnownHostsFile /home/{{ sre_sandbox_guest_user | default('agent') }}/.ssh/known_hosts
             StrictHostKeyChecking yes
 
         {% endfor %}

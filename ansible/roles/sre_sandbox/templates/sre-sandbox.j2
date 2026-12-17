@@ -1,7 +1,10 @@
-{# Compute egress rules, secrets, and env directly in Jinja (no intermediate sandbox.json). #}
+{# Compute egress rules, secrets, and env directly in Jinja. #}
+{%- set guest_user = sre_sandbox_guest_user | default('agent') -%}
+{%- set guest_uid = sre_sandbox_guest_uid | default(1000) -%}
+{%- set guest_home = '/home/' ~ guest_user -%}
 {%- set net_rules = [] -%}
 {%- set secrets = [] -%}
-{%- set guest_env = {} -%}
+{%- set guest_env = {'HOME': guest_home} -%}
 {%- set ns = namespace(external=false) -%}
 {%- if inference_gateway_enabled | default(true) -%}
   {%- set _ = net_rules.append('allow:egress@host:tcp:' ~ (inference_gateway_port | default(4000))) -%}
@@ -12,7 +15,7 @@
 {%- endif -%}
 {%- if k8s_broker_enabled | default(false) -%}
   {%- set _ = net_rules.append('allow:egress@host:tcp:' ~ (k8s_broker_port | default(8001))) -%}
-  {%- set _ = guest_env.update({'KUBECONFIG': '/root/.kube/config'}) -%}
+  {%- set _ = guest_env.update({'KUBECONFIG': guest_home ~ '/.kube/config'}) -%}
 {%- endif -%}
 {%- if git_broker_enabled | default(false) -%}
   {%- set _ = net_rules.append('allow:egress@host:tcp:' ~ (git_broker_ssh_port | default(2222))) -%}
@@ -69,10 +72,6 @@
     {%- endif -%}
   {%- endif -%}
 {%- endfor -%}
-{%- if sre_sandbox_telegram_enabled | default(false) -%}
-  {%- set _ = net_rules.append('allow:egress@api.telegram.org:tcp:443') -%}
-  {%- set ns.external = true -%}
-{%- endif -%}
 {%- for entry in sre_sandbox_allow_hosts | default([]) -%}
   {%- if ':' in entry -%}
     {%- set _ = net_rules.append('allow:egress@' ~ entry.split(':', 1)[0] ~ ':tcp:' ~ entry.split(':', 1)[1]) -%}
@@ -110,7 +109,6 @@ KUBECONFIG_HOST={{ (k8s_broker_sandbox_kubeconfig | default('/etc/sre/kubeconfig
 STATE_DIR={{ sre_sandbox_state_dir | quote }}
 SSH_DIR="${STATE_DIR}/ssh"
 WORKSPACE_DIR={{ sre_sandbox_workspace_dir | quote }}
-MSB_HOME={{ sre_sandbox_msb_home | quote }}
 SANDBOX_USER={{ sre_sandbox_user | quote }}
 CA_PATH={{ ca_path | quote }}
 LOCK_FILE="${STATE_DIR}/.lock"
@@ -186,35 +184,34 @@ compute_fingerprint() {
 
 build_and_create() {
   local digest="$1" fp="$2"
-  local root_disk_spec="{{ sre_sandbox_root_disk_gb }}G"
-  [ "$(stat -f -c %T "$MSB_HOME" 2>/dev/null || true)" = "xfs" ] && root_disk_spec="flat:{{ sre_sandbox_root_disk_gb }}G"
-
   local -a msb_args=(
     create "$IMAGE"
     --name "$NAME"
     --pull never
     --conf "$NET_CONF"
-    --root-disk "$root_disk_spec"
+    --user {{ guest_uid }}:{{ guest_uid }}
+    --workdir /workspace
+    --root-disk {{ sre_sandbox_root_disk_gb }}G
     --cpus {{ sre_sandbox_cpus }}
     --memory {{ sre_sandbox_memory_mb }}M
     --thp madvise
     --nested-virt false
     --net-default-egress deny
     --dns-nameserver 127.0.0.53
-    --mount-dir "${WORKSPACE_DIR}:/workspace"
+    --mount-dir "${WORKSPACE_DIR}:/workspace:uid={{ guest_uid }},gid={{ guest_uid }}"
     --mount-dir "${SKILLS_DIR}:/etc/sre-skills:ro,uid=0,gid=0"
-    --mount-file "${GITCONFIG}:/root/.gitconfig:ro"
+    --mount-file "${GITCONFIG}:{{ guest_home }}/.gitconfig:ro,uid={{ guest_uid }},gid={{ guest_uid }}"
 {% for rule in unique_net_rules %}
     --net-rule {{ rule | quote }}
 {% endfor %}
 {% if k8s_broker_enabled | default(false) %}
-    --mount-file "${KUBECONFIG_HOST}:/root/.kube/config:ro"
+    --mount-file "${KUBECONFIG_HOST}:{{ guest_home }}/.kube/config:ro,uid={{ guest_uid }},gid={{ guest_uid }}"
 {% endif %}
 {% if git_broker_enabled | default(false) %}
-    --mount-file "${SSH_DIR}/config:/root/.ssh/config:ro"
-    --mount-file "${SSH_DIR}/known_hosts:/root/.ssh/known_hosts:ro"
+    --mount-file "${SSH_DIR}/config:{{ guest_home }}/.ssh/config:ro,uid={{ guest_uid }},gid={{ guest_uid }}"
+    --mount-file "${SSH_DIR}/known_hosts:{{ guest_home }}/.ssh/known_hosts:ro,uid={{ guest_uid }},gid={{ guest_uid }}"
 {% for slug in repo_slugs %}
-    --mount-file "${SSH_DIR}/id_{{ slug }}:/root/.ssh/id_{{ slug }}:ro"
+    --mount-file "${SSH_DIR}/id_{{ slug }}:{{ guest_home }}/.ssh/id_{{ slug }}:ro,uid={{ guest_uid }},gid={{ guest_uid }}"
 {% endfor %}
 {% endif %}
 {% if sre_sandbox_allow_private_dns | default(false) %}
