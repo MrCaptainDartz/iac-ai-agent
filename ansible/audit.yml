@@ -1,0 +1,6 @@
+---
+- name: Audit AI SRE Agent host and live microVM security invariants (read-only)
+  hosts: all
+  become: true
+  roles:
+    - role: audit

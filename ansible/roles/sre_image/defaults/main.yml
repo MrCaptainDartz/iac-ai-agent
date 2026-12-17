@@ -1,0 +1,7 @@
+---
+sre_image_src: "{{ playbook_dir }}/../image/workspace"
+sre_image_tag: "sre/workspace:1"
+sre_image_mode: "auto"
+sre_image_state_dir: /var/lib/sre/images/workspace
+sre_image_builder: /usr/local/sbin/sre-image-build
+sre_image_sandbox_user: "{{ sandbox_user_name | default('sre') }}"

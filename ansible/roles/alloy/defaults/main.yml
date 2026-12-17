@@ -1,0 +1,5 @@
+---
+alloy_enabled: false
+alloy_loki_url: ""
+alloy_log_level: "warn"
+alloy_config_file: /etc/alloy/config.alloy

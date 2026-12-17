@@ -1,219 +1,206 @@
 ---
-- name: Provision and configure AI agent VM environment
+- name: Provision and configure AI SRE Agent VM host
   hosts: all
   become: true
   pre_tasks:
-    - name: Default the agent account name when the deployment did not set it
-      ansible.builtin.set_fact:
-        agent_name: "{{ agent_name | default('agent') }}"
-
     - name: Wait for cloud-init to finish its initial setup
       ansible.builtin.wait_for:
         path: /var/lib/cloud/instance/boot-finished
         state: present
         timeout: 600
+      tags: [always]
 
-    # Checked before the filter is lifted: a run failing here would leave the agent zone open.
     - name: Pre-flight check that the inference gateway has an alias table
       ansible.builtin.assert:
         that:
           - inference_gateway_models is defined
           - inference_gateway_models | length > 0
-        fail_msg: "inference_gateway_enabled with no alias table: declare inference_gateway_models, or set the flag to false (README)."
+        fail_msg: "inference_gateway_enabled with no alias table: declare inference_gateway_models or disable it."
       when: inference_gateway_enabled | default(true)
-
-    - name: Pre-flight check that the egress proxy has an allowlist
-      ansible.builtin.assert:
-        that:
-          - agent_egress_proxy_allowlist is defined
-          - agent_egress_proxy_allowlist | length > 0
-        fail_msg: "agent_egress_proxy_enabled with no allowlist: declare agent_egress_proxy_allowlist, or set the flag to false (README)."
-      when: agent_egress_proxy_enabled | default(false)
+      tags: [always]
 
     - name: Pre-flight check that the Kubernetes broker has a kubeconfig
+      vars:
+        k8s_kc_src: "{{ k8s_broker_kubeconfig_src | default(inventory_dir ~ '/../files/k8s-broker.kubeconfig') }}"
       ansible.builtin.assert:
         that:
-          - k8s_broker_kubeconfig_src | default('') | length > 0
-          - (lookup('ansible.builtin.file', k8s_broker_kubeconfig_src | default(''), errors='ignore') | default('', true)) is search('server:')
-        fail_msg: "k8s_broker_enabled, but k8s_broker_kubeconfig_src is missing, unreadable or without a server: line (README)."
+          - k8s_kc_src | length > 0
+          - (lookup('ansible.builtin.file', k8s_kc_src, errors='ignore') | default('', true)) is search('server:')
+        fail_msg: "k8s_broker_enabled, but {{ k8s_kc_src }} is missing or has no server: line."
       when: k8s_broker_enabled | default(false)
+      tags: [always]
 
-    - name: Check whether the deployment key exists on the control node
-      ansible.builtin.stat:
-        path: "{{ git_broker_ssh_key_src }}"
-      register: git_broker_deployment_key
-      delegate_to: localhost
-      become: false
-      when: git_broker_enabled | default(false)
-
-    - name: Publish a fresh deployment key for the forge, on the run that creates it
+    - name: Auto-generate mandatory webhook-bridge Bearer token on control node if absent
+      vars:
+        wb_token_path: "{{ webhook_bridge_token_src | default(playbook_dir ~ '/output/webhook-bridge.token') }}"
       when:
-        - git_broker_enabled | default(false)
-        - git_broker_ssh_key_src | default('') | length > 0
-        - not (git_broker_deployment_key.stat.exists | default(false))
+        - webhook_bridge_enabled | default(false)
+        - wb_token_path | length > 0
       delegate_to: localhost
       become: false
+      run_once: true
+      tags: [always, webhook_bridge]
       block:
-        - name: Create the output directory
+        - name: Ensure webhook token directory exists
           ansible.builtin.file:
-            path: "{{ git_broker_ssh_key_src | dirname }}"
+            path: "{{ wb_token_path | dirname }}"
             state: directory
             mode: "0700"
 
-        - name: Generate the deployment key and its public half
-          ansible.builtin.command:
-            cmd: >-
-              ssh-keygen -q -t ed25519 -N '' -C git-broker
-              -f {{ git_broker_ssh_key_src }}
-            creates: "{{ git_broker_ssh_key_src }}"
+        - name: Generate random 256-bit Bearer token if missing
+          ansible.builtin.shell:
+            executable: /bin/bash
+            cmd: "umask 077 && openssl rand -hex 32 > {{ wb_token_path | quote }}"
+            creates: "{{ wb_token_path }}"
+          register: wb_token_generated
 
-        - name: Give the key to register, and stop before a run that could only fail
+        - name: Inform operator of newly generated webhook-bridge Bearer token location
           ansible.builtin.debug:
-            msg:
-              - "Deployment key created: {{ git_broker_ssh_key_src }}"
-              - "Its public half, to register, is {{ git_broker_ssh_key_src }}.pub"
-              - >-
-                Register it as a WRITE deploy key on
-                {{ git_broker_repos | default([]) | join(', ') }}, then run the play again.
+            msg: >-
+              Generated webhook-bridge Bearer token at {{ wb_token_path }}.
+              Configure Alertmanager webhook_configs with authorization.credentials from this file.
+          when: wb_token_generated.changed | default(false)
 
-        - name: End the play here — the forge does not know that key yet
+    - name: Check whether each forge's account key exists on the control node
+      ansible.builtin.stat:
+        path: "{{ item.key_src }}"
+      loop: "{{ git_broker_forges | default([]) }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: git_broker_forge_keys
+      delegate_to: localhost
+      become: false
+      when: git_broker_enabled | default(false)
+      tags: [always, git_broker]
+
+    - name: Generate missing ECDSA P-384 forge account keys and pause for forge registration
+      when:
+        - git_broker_enabled | default(false)
+        - git_broker_forge_keys.results | default([]) | selectattr('stat.exists', 'equalto', false) | list | length > 0
+      delegate_to: localhost
+      become: false
+      tags: [always, git_broker]
+      block:
+        - name: Create key directory
+          ansible.builtin.file:
+            path: "{{ (item.item.key_src) | dirname }}"
+            state: directory
+            mode: "0700"
+          loop: "{{ git_broker_forge_keys.results | selectattr('stat.exists', 'equalto', false) | list }}"
+          loop_control:
+            label: "{{ item.item.name }}"
+
+        - name: Generate missing ECDSA P-384 keys
+          ansible.builtin.command:
+            argv:
+              - ssh-keygen
+              - -q
+              - -t
+              - ecdsa
+              - -b
+              - "384"
+              - -N
+              - ""
+              - -C
+              - "sre-agent-{{ item.item.name }}"
+              - -f
+              - "{{ item.item.key_src }}"
+            creates: "{{ item.item.key_src }}"
+          loop: "{{ git_broker_forge_keys.results | selectattr('stat.exists', 'equalto', false) | list }}"
+          loop_control:
+            label: "{{ item.item.name }}"
+
+        - name: Instruct operator to register generated public keys on each forge
+          ansible.builtin.debug:
+            msg: >-
+              {{ item.item.name }}: fresh ECDSA P-384 key created at {{ item.item.key_src }}.
+              Register {{ item.item.key_src }}.pub as a write key on the dedicated bot account / repo
+              on {{ item.item.host }}, then re-run the playbook.
+          loop: "{{ git_broker_forge_keys.results | selectattr('stat.exists', 'equalto', false) | list }}"
+          loop_control:
+            label: "{{ item.item.name }}"
+
+        - name: End play until generated keys are registered on the forge
           ansible.builtin.meta: end_play
 
-    - name: Pre-flight check that this VM reaches the forge's SSH
+    - name: Pre-flight check that this VM reaches every declared forge over SSH
       ansible.builtin.wait_for:
-        host: "{{ git_broker_forge_ssh_host }}"
-        port: "{{ git_broker_forge_ssh_port }}"
+        host: "{{ item.host }}"
+        port: "{{ item.port | default(22) }}"
         timeout: 10
-        msg: "{{ git_broker_forge_ssh_host }}:{{ git_broker_forge_ssh_port }} unreachable from this VM — it carries the git transport: open it."
-      when:
-        - git_broker_enabled | default(false)
-        - git_broker_forge_ssh_host | default('') | length > 0
-
-    - name: Pre-flight check that this VM reaches the forge's HTTPS
-      ansible.builtin.wait_for:
-        host: "{{ git_broker_api_upstream | urlsplit('hostname') }}"
-        port: "{{ git_broker_api_upstream | urlsplit('port') | default(443, true) }}"
-        timeout: 10
-        msg: >-
-          {{ git_broker_api_upstream }} unreachable from this VM — it carries the API and LFS: open it, and
-          give the VM the resolver that knows this name.
-      when:
-        - git_broker_enabled | default(false)
-        - git_broker_api_upstream | default('') | length > 0
-
-    - name: Pre-flight check that the git broker has its credentials
-      ansible.builtin.assert:
-        that:
-          - git_broker_forge_ssh_host | default('') | length > 0
-          - git_broker_repos | default([]) | length > 0
-          - git_broker_forge_host_key | default('') | length > 0
-          - (lookup('ansible.builtin.file', git_broker_ssh_key_src | default(''), errors='ignore') | default('', true) | trim) | length > 0
-        fail_msg: "git_broker_enabled, but the forge endpoint, the repositories, the forge host key or the deployment key is missing or unreadable (README)."
+        msg: "{{ item.host }}:{{ item.port | default(22) }} unreachable from this VM."
+      loop: "{{ git_broker_forges | default([]) }}"
+      loop_control:
+        label: "{{ item.name }}"
       when: git_broker_enabled | default(false)
-
-    - name: Pre-flight check that the git broker's HTTP half is complete
-      ansible.builtin.assert:
-        that:
-          - token_proxy_enabled | default(false)
-          - (lookup('ansible.builtin.file', git_broker_token_src | default(''), errors='ignore') | default('', true) | trim) | length > 0
-          - >-
-            (git_broker_api_ca_src | default('') | length == 0) or ((lookup('ansible.builtin.file',
-            git_broker_api_ca_src | default(''), errors='ignore') | default('', true)) | length > 0)
-        fail_msg: >-
-          git_broker_api_upstream declared, but the HTTP half is incomplete: token_proxy_enabled false, token file
-          missing, or the authority unreadable (README) — or drop it for a git-only broker.
-      when:
-        - git_broker_enabled | default(false)
-        - git_broker_api_upstream | default('') | length > 0
-
-    - name: Pre-flight check that this VM reaches the observability endpoints
-      ansible.builtin.wait_for:
-        host: "{{ item | urlsplit('hostname') }}"
-        port: "{{ item | urlsplit('port') | default(443, true) }}"
-        timeout: 10
-        msg: >-
-          {{ item }} unreachable from this VM — the relay for it can only fail: open it, and give the
-          VM the resolver that knows this name.
-      loop:
-        - "{{ observability_relay_prometheus_upstream | default('') }}"
-        - "{{ observability_relay_alertmanager_upstream | default('') }}"
-        - "{{ observability_relay_grafana_upstream | default('') }}"
-      when:
-        - observability_relay_enabled | default(false)
-        - token_proxy_enabled | default(false)
-        - item | length > 0
-
-    - name: Pre-flight check that the Grafana relay has its service-account token
-      ansible.builtin.assert:
-        that:
-          - token_proxy_enabled | default(false)
-          - (lookup('ansible.builtin.file', observability_relay_grafana_token_src | default(''), errors='ignore') | default('', true) | trim) | length > 0
-        fail_msg: >-
-          observability_relay_grafana_upstream declared, but the relay is incomplete: token_proxy_enabled false,
-          or the service-account token unreadable (README) — or drop Grafana for the two that need no credential.
-      when:
-        - observability_relay_enabled | default(false)
-        - observability_relay_grafana_upstream | default('') | length > 0
-
-    # Provisioning needs the network this filter removes: lifted for the run, re-applied last — a run failing before that leaves the agent zone open.
-    - name: Check whether the agent egress filter is currently loaded
-      ansible.builtin.command:
-        cmd: /usr/sbin/nft list table inet agent_egress
-      register: agent_egress_filter
-      changed_when: false
-      failed_when: false
-
-    - name: Lift the agent egress filter for the duration of the run
-      ansible.builtin.command:
-        cmd: /usr/sbin/nft destroy table inet agent_egress
-      changed_when: true
-      when: agent_egress_filter.rc | default(1) == 0
+      tags: [git_broker]
 
   roles:
-    - system_timezone
-    - essential_packages
-    - developer_config
-    - security_hardening
-    - agent_user
-    - podman_gvisor
-    - firewall
-    - nvm
-    - uv
+    - role: system_timezone
+      tags: [base]
+    - role: essential_packages
+      tags: [base]
+    - role: security_hardening
+      tags: [security]
+    - role: sandbox_user
+      tags: [base, users, sandbox]
+    - role: firewall
+      tags: [firewall, security]
+    - role: uv
+      when: inference_gateway_enabled | default(true)
+      tags: [inference]
     - role: ollama
       when: ollama_enabled | default(true)
-    # Trust zone first: every component holding a secret runs under it, never under the agent uid.
-    - trust_zone
-    - inference_gateway
-    - agent_egress_proxy
-    - k8s_broker
-    - git_broker
-    - observability_relay
-    - role: token_proxy
-      vars:
-        # The single hand-off point: every declaring role contributes its entries here.
-        token_proxy_injections: "{{ (git_broker_injections | default([])) + (observability_relay_injections | default([])) }}"
-    # Last: locks the sandbox down and closes the pre_tasks window.
-    - agent_egress
+      tags: [inference, ollama]
+    - role: inference_gateway
+      when: inference_gateway_enabled | default(true)
+      tags: [inference, gateway]
+    - role: k8s_broker
+      when: k8s_broker_enabled | default(false)
+      tags: [k8s_broker]
+    - role: git_broker
+      when: git_broker_enabled | default(false)
+      tags: [git_broker]
+    - role: sre_sandbox
+      when: sre_sandbox_enabled | default(true)
+      tags: [sandbox]
+    - role: sre_image
+      when: sre_sandbox_enabled | default(true)
+      tags: [image]
+    - role: webhook_bridge
+      when: webhook_bridge_enabled | default(false)
+      tags: [webhook_bridge]
+    - role: alloy
+      when: alloy_enabled | default(false)
+      tags: [alloy, observability]
+
   post_tasks:
     - name: Check if a reboot is required
       ansible.builtin.stat:
         path: /var/run/reboot-required
       register: reboot_required_file
 
-    # A VM that does not survive its own reboots can turn this off: the play ends on the running kernel.
-    - name: Reboot machine to apply pending kernel updates
+    - name: Reboot machine to apply pending kernel updates before starting microVM
       ansible.builtin.reboot:
         msg: "Rebooting machine to apply pending kernel updates"
       when:
         - reboot_required_file.stat.exists
         - system_reboot_on_kernel_update | default(true)
 
-    - name: VM Ready for AI Agent
+    - name: Boot and verify the persistent SRE microVM via systemd
+      ansible.builtin.include_role:
+        name: sre_sandbox
+        tasks_from: boot.yml
+        apply:
+          tags: [sandbox, image]
+      when: sre_sandbox_enabled | default(true)
+      tags: [sandbox, image]
+
+    - name: Report host readiness
       ansible.builtin.debug:
         msg:
           - "{{ inventory_hostname }} is ready!"
-          - "Connect to the VM with 'ssh {{ agent_name }}@{{ ansible_host }}'"
-          - >-
-            {{ 'Ollama is installed and ready. You can initialize your AI agent.'
-               if (ollama_enabled | default(true))
-               else 'Ollama installation was skipped. Your VM environment is ready for your AI agent.' }}
+          - "Admin SSH: ssh {{ ansible_user | default('ubuntu') }}@{{ ansible_host }}"
+          - "Enter microVM shell: ssh -t {{ ansible_user | default('ubuntu') }}@{{ ansible_host }} sudo -u {{ sandbox_user_name | default('sre') }} -H sre-sandbox shell"
+          - "Run read-only audit: ANSIBLE_CONFIG=ansible/ansible.cfg ansible-playbook -i ansible/inventory/inventory.yml ansible/audit.yml"
+      tags: [always]

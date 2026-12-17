@@ -5,53 +5,23 @@
     upgrade: dist
     cache_valid_time: 3600
 
-- name: Install essential system tools (Linux - apt)
+- name: Install minimal host system packages
   ansible.builtin.apt:
     name:
-      # Hypervisor integration (Proxmox VE)
       - qemu-guest-agent
-      # Editors
+      - curl
+      - git
+      - jq
       - vim
       - nano
-      # Version control
-      - git
-      - git-lfs
-      # Search & Code exploration
-      - ripgrep
-      - fd-find
-      # Network tools
-      - curl
-      - wget
-      - netcat-openbsd
+      - tmux
+      - htop
+      - lsof
       - dnsutils
       - iputils-ping
-      - traceroute
-      - tcpdump
-      - nmap
-      - socat
-      # Performance & Hardware/GPU Monitoring
-      - btop
-      - htop
-      - iotop
-      - iftop
-      - sysstat
-      - procps
-      - nvtop
-      # Debugging tools
-      - strace
-      - lsof
-      # System utilities & Archives
-      - tmux
-      - tree
-      - jq
+      - less
       - unzip
       - zstd
-      - rsync
-      - less
-      - file
-      # Development & Build tools
-      - build-essential
-      # Security & ACL
       - acl
       - ufw
     state: present

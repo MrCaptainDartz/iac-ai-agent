@@ -1,0 +1,374 @@
+---
+# Install pinned msb/libkrunfw, mount XFS reflink storage, stage tokens/skills, and deploy the helper/unit.
+
+- name: Assert architecture and sandbox name are valid
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['architecture'] == 'x86_64'
+      - sre_sandbox_name is match('^[a-z0-9][a-z0-9-]{0,31}$')
+    fail_msg: "sre_sandbox requires x86_64 and a valid lowercase sre_sandbox_name."
+
+- name: Assert Alertmanager is never allowlisted, Grafana token uses HTTPS, and egress hosts avoid msb group keywords
+  vars:
+    msb_groups: ['any', 'host', 'private', 'public', 'meta', 'metadata', 'loopback', 'link-local', 'link_local', 'multicast', 'dns']
+    all_host_entries: >-
+      {{ (sre_sandbox_allow_hosts | default([]))
+         + ((git_broker_forges | default([]) | selectattr('api_hosts', 'defined') | map(attribute='api_hosts') | flatten)
+            if (git_broker_enabled | default(false)) else []) }}
+    obs_urls: >-
+      {{ [sre_observability_prometheus_url | default(''),
+          sre_observability_grafana_url | default(''),
+          sre_observability_loki_url | default('')] | select('truthy') | list }}
+    all_bare_hosts: >-
+      {{ (all_host_entries | map('regex_replace', ':[^:]+$', '') | map('lower') | list)
+         + (obs_urls | map('regex_replace', '^https?://', '') | map('regex_replace', '/.*$', '') | map('regex_replace', ':[^:]+$', '') | map('lower') | list) }}
+  ansible.builtin.assert:
+    that:
+      - (all_host_entries + obs_urls) | select('search', '(?i)alertmanager') | list | length == 0
+      - all_host_entries | select('search', '://|\s') | list | length == 0
+      - all_bare_hosts | intersect(msb_groups) | length == 0
+      - (sre_observability_grafana_url | default('') | length == 0)
+        or (sre_observability_grafana_token_src | default('') | length == 0)
+        or (sre_observability_grafana_url is match('^https://'))
+    fail_msg: >-
+      Invalid egress host/observability config: never allowlist Alertmanager, omit schemes from allow_hosts,
+      avoid msb reserved group names, and use https:// for Grafana when GRAFANA_TOKEN is attached.
+
+- name: Create SRE sandbox configuration directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ sre_sandbox_config_dir }}", group: "{{ sre_sandbox_user }}", mode: '0750' }
+    - { path: "{{ sre_sandbox_tokens_dir }}", group: "{{ sre_sandbox_user }}", mode: '0750' }
+    - { path: "{{ sre_sandbox_skills_dir }}", group: root, mode: '0755' }
+
+- name: Remove legacy sandbox.json if upgrading an existing VM
+  ansible.builtin.file:
+    path: "{{ sre_sandbox_config_dir }}/sandbox.json"
+    state: absent
+
+- name: Seed read-only skills directory README if absent
+  ansible.builtin.copy:
+    content: |
+      # SRE Agent Skills & Runbooks (Read-Only)
+      Files placed in this directory on the host (/etc/sre/skills) are mounted
+      read-only at /etc/sre-skills inside the microVM. Put cluster runbooks,
+      GitOps conventions, and Hermes skills here so an injected agent cannot
+      tamper with its own baseline instructions.
+    dest: "{{ sre_sandbox_skills_dir }}/README.md"
+    owner: root
+    group: root
+    mode: '0644'
+    force: false
+
+- name: Configure msb HTTP denial behavior
+  ansible.builtin.copy:
+    content: |
+      network:
+        http:
+          deny_response: false
+    dest: "{{ sre_sandbox_msb_network_config }}"
+    owner: root
+    group: "{{ sre_sandbox_user }}"
+    mode: '0640'
+
+- name: Deploy read-only guest gitconfig
+  ansible.builtin.template:
+    src: guest-gitconfig.j2
+    dest: "{{ sre_sandbox_config_dir }}/gitconfig"
+    owner: root
+    group: "{{ sre_sandbox_user }}"
+    mode: '0640'
+
+# --- Token provisioning (never copied into microVM; substituted by msb on host) ---
+
+- name: Stat declared forge API tokens on control node
+  ansible.builtin.stat:
+    path: "{{ item.api_token_src }}"
+  loop: "{{ git_broker_forges | default([]) }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: sre_forge_tokens
+  delegate_to: localhost
+  become: false
+  when:
+    - git_broker_enabled | default(false)
+    - item.api_token_src | default('') | length > 0
+
+- name: Assert every declared forge API token file exists
+  ansible.builtin.assert:
+    that:
+      - item.stat.exists | default(false)
+    fail_msg: "Declared forge API token file is missing: {{ item.item.api_token_src }}"
+  loop: "{{ sre_forge_tokens.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.name | default('?') }}"
+  when: not (item.skipped | default(false))
+
+- name: Install forge API tokens into host token directory
+  ansible.builtin.copy:
+    src: "{{ item.item.api_token_src }}"
+    dest: "{{ sre_sandbox_tokens_dir }}/{{ item.item.token_env | default('FORGE_TOKEN') }}.token"
+    owner: root
+    group: "{{ sre_sandbox_user }}"
+    mode: '0640'
+  loop: "{{ sre_forge_tokens.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.name | default('?') }}"
+  when: item.stat.exists | default(false)
+  no_log: true
+
+- name: Stat Grafana Viewer token on control node
+  ansible.builtin.stat:
+    path: "{{ sre_observability_grafana_token_src }}"
+  register: sre_grafana_token_stat
+  delegate_to: localhost
+  become: false
+  when:
+    - sre_observability_grafana_url | default('') | length > 0
+    - sre_observability_grafana_token_src | default('') | length > 0
+
+- name: Assert Grafana Viewer token exists when declared
+  ansible.builtin.assert:
+    that:
+      - sre_grafana_token_stat.stat.exists | default(false)
+    fail_msg: "Declared Grafana Viewer token file is missing: {{ sre_observability_grafana_token_src }}"
+  when:
+    - sre_observability_grafana_url | default('') | length > 0
+    - sre_observability_grafana_token_src | default('') | length > 0
+
+- name: Install Grafana Viewer token into host token directory
+  ansible.builtin.copy:
+    src: "{{ sre_observability_grafana_token_src }}"
+    dest: "{{ sre_sandbox_tokens_dir }}/GRAFANA_TOKEN.token"
+    owner: root
+    group: "{{ sre_sandbox_user }}"
+    mode: '0640'
+  when: sre_grafana_token_stat.stat.exists | default(false)
+  no_log: true
+
+- name: Find existing token files in host token directory
+  ansible.builtin.find:
+    paths: "{{ sre_sandbox_tokens_dir }}"
+    patterns: "*.token"
+  register: sre_existing_tokens
+
+- name: Prune stale token files no longer declared
+  vars:
+    expected_tokens: >-
+      {{ ((git_broker_forges | default([]) | selectattr('api_token_src', 'defined') | selectattr('api_token_src', 'truthy')
+           | map(attribute='token_env', default='FORGE_TOKEN') | map('regex_replace', '$', '.token') | list)
+          if (git_broker_enabled | default(false)) else [])
+         + (['GRAFANA_TOKEN.token'] if (sre_grafana_token_stat.stat.exists | default(false)) else []) }}
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ sre_existing_tokens.files | default([]) }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+  when: (item.path | basename) not in expected_tokens
+
+# --- Optional internal root CA for msb TLS interception ---
+
+- name: Install internal root CA in host trust store when declared
+  when: sre_internal_ca_src | default('') | length > 0
+  block:
+    - name: Stat internal root CA on control node
+      ansible.builtin.stat:
+        path: "{{ sre_internal_ca_src }}"
+      register: sre_internal_ca_stat
+      delegate_to: localhost
+      become: false
+      run_once: true
+
+    - name: Assert internal root CA exists
+      ansible.builtin.assert:
+        that:
+          - sre_internal_ca_stat.stat.exists | default(false)
+        fail_msg: "{{ sre_internal_ca_src }} is missing; place the root CA there or clear sre_internal_ca_src."
+      run_once: true
+
+    - name: Copy internal root CA into host trust store
+      ansible.builtin.copy:
+        src: "{{ sre_internal_ca_src }}"
+        dest: "/usr/local/share/ca-certificates/{{ sre_internal_ca_name }}.crt"
+        owner: root
+        group: root
+        mode: '0644'
+      register: sre_internal_ca_installed
+
+    - name: Refresh host CA bundle
+      ansible.builtin.command:
+        cmd: update-ca-certificates
+      when: sre_internal_ca_installed.changed | default(false)
+      changed_when: true
+
+# --- Install microsandbox (msb + libkrunfw), pinned SHA256 verified ---
+
+- name: Create msb runtime directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  loop:
+    - "{{ sre_sandbox_msb_binary | dirname }}"
+    - "{{ sre_sandbox_msb_libkrunfw | dirname }}"
+
+- name: Install verified msb binary and libkrunfw library
+  ansible.builtin.get_url:
+    url: "{{ sre_sandbox_msb_release_url }}/{{ item.asset }}"
+    dest: "{{ item.dest }}"
+    checksum: "sha256:{{ item.sha256 }}"
+    owner: root
+    group: root
+    mode: '0755'
+  loop:
+    - { asset: "{{ sre_sandbox_msb_binary_asset }}", dest: "{{ sre_sandbox_msb_binary }}", sha256: "{{ sre_sandbox_msb_binary_sha256 }}" }
+    - { asset: "{{ sre_sandbox_msb_libkrunfw_asset }}", dest: "{{ sre_sandbox_msb_libkrunfw }}", sha256: "{{ sre_sandbox_msb_libkrunfw_sha256 }}" }
+  loop_control:
+    label: "{{ item.dest }}"
+
+- name: Publish msb on system PATH
+  ansible.builtin.template:
+    src: microsandbox.sh.j2
+    dest: /etc/profile.d/microsandbox.sh
+    owner: root
+    group: root
+    mode: '0644'
+
+# --- Dedicated XFS reflink disk for ~/.microsandbox ---
+
+- name: Locate dedicated microsandbox disk by QEMU serial
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: "lsblk -dnpo NAME,SERIAL | awk -v s={{ sre_sandbox_msb_disk_label | quote }} '$2 == s { print $1; exit }'"
+  register: sre_msb_disk
+  changed_when: false
+
+- name: Format, mount, and verify XFS reflink disk for microsandbox
+  when: (sre_msb_disk.stdout | default('') | trim) | length > 0
+  block:
+    - name: Install xfsprogs
+      ansible.builtin.apt:
+        name: xfsprogs
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Format dedicated disk as XFS with reflink when unformatted
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          dev={{ (sre_msb_disk.stdout | trim) | quote }}
+          mp={{ sre_sandbox_msb_home | quote }}
+          if ! mountpoint -q "$mp" && [ -d "$mp" ] && [ -n "$(ls -A "$mp")" ]; then
+            echo "Refusing to mount $dev over non-empty $mp (rebuild VM to switch storage)" >&2
+            exit 1
+          fi
+          fstype="$(blkid -o value -s TYPE "$dev" 2>/dev/null || true)"
+          if [ -z "$fstype" ]; then
+            mkfs.xfs -m reflink=1,crc=1 -L {{ sre_sandbox_msb_disk_label | quote }} "$dev"
+            udevadm settle
+            echo FORMATTED
+          elif [ "$fstype" != "xfs" ]; then
+            echo "Refusing to overwrite existing $fstype filesystem on $dev" >&2
+            exit 1
+          fi
+      register: sre_msb_disk_mkfs
+      changed_when: "'FORMATTED' in sre_msb_disk_mkfs.stdout"
+
+    - name: Mount XFS reflink disk on ~/.microsandbox
+      ansible.posix.mount:
+        path: "{{ sre_sandbox_msb_home }}"
+        src: "LABEL={{ sre_sandbox_msb_disk_label }}"
+        fstype: xfs
+        opts: defaults,noatime,discard
+        state: mounted
+
+    - name: Verify XFS reflink is enabled
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: "xfs_info {{ sre_sandbox_msb_home | quote }} | grep -q 'reflink=1'"
+      changed_when: false
+
+- name: Ensure ~/.microsandbox ownership and restricted permissions
+  ansible.builtin.file:
+    path: "{{ sre_sandbox_msb_home }}"
+    state: directory
+    owner: "{{ sre_sandbox_user }}"
+    group: "{{ sre_sandbox_user }}"
+    mode: '0700'
+
+- name: Configure headless file-backed secret store in ~/.microsandbox/config.json
+  ansible.builtin.copy:
+    content: |
+      {
+        "secrets": {
+          "store": "file"
+        }
+      }
+    dest: "{{ sre_sandbox_msb_home }}/config.json"
+    owner: "{{ sre_sandbox_user }}"
+    group: "{{ sre_sandbox_user }}"
+    mode: '0600'
+
+- name: Verify msb doctor reaches KVM as the sandbox account
+  ansible.builtin.command:
+    cmd: "{{ sre_sandbox_msb_binary }} doctor"
+  become: true
+  become_user: "{{ sre_sandbox_user }}"
+  environment:
+    HOME: "/home/{{ sre_sandbox_user }}"
+    MSB_LIBKRUNFW_PATH: "{{ sre_sandbox_msb_libkrunfw }}"
+    MSB_SECRET_STORE: "file"
+    MSB_PATH: "{{ sre_sandbox_msb_binary }}"
+  register: sre_msb_doctor
+  changed_when: false
+  failed_when: false
+
+- name: Assert msb doctor reports KVM read/write access
+  vars:
+    report: "{{ (sre_msb_doctor.stdout | default('')) ~ (sre_msb_doctor.stderr | default('')) }}"
+  ansible.builtin.assert:
+    that:
+      - sre_msb_doctor.rc | default(1) == 0
+      - "'read/write' in report"
+      - "'permission denied' not in report"
+    fail_msg: "msb doctor cannot access /dev/kvm as {{ sre_sandbox_user }}: {{ report | trim }}"
+
+# --- Sandbox state dirs, helper CLI, and system unit ---
+
+- name: Create sandbox state and workspace directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ sre_sandbox_user }}"
+    group: "{{ sre_sandbox_user }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ sre_sandbox_state_dir }}", mode: '0700' }
+    - { path: "{{ sre_sandbox_state_dir }}/ssh", mode: '0700' }
+    - { path: "{{ sre_sandbox_workspace_dir }}", mode: '0750' }
+
+- name: Deploy the sre-sandbox lifecycle helper
+  ansible.builtin.template:
+    src: sre-sandbox.j2
+    dest: "{{ sre_sandbox_helper }}"
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Deploy system systemd unit for persistent SRE microVM
+  ansible.builtin.template:
+    src: sre-sandbox.service.j2
+    dest: "/etc/systemd/system/{{ sre_sandbox_service_name }}.service"
+    owner: root
+    group: root
+    mode: '0644'

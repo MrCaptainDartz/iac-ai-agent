@@ -1,0 +1,34 @@
+# Alertmanager webhook bridge (Ansible Managed)
+[Unit]
+Description=Alertmanager webhook bridge ({{ webhook_bridge_service_name }})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ webhook_bridge_user }}
+Group={{ webhook_bridge_user }}
+Environment=PYTHONUNBUFFERED=1
+Environment=WEBHOOK_BIND_HOST={{ webhook_bridge_bind_host }}
+Environment=WEBHOOK_BIND_PORT={{ webhook_bridge_port }}
+Environment=WEBHOOK_UPSTREAM_PORT={{ webhook_bridge_upstream_port }}
+Environment=WEBHOOK_UPSTREAM_PATH={{ webhook_bridge_upstream_path }}
+Environment=WEBHOOK_ALLOW_CIDRS={{ webhook_bridge_allow_cidrs | join(',') }}
+Environment=WEBHOOK_IGNORE_ALERTS={{ webhook_bridge_ignore_alerts | join(',') }}
+Environment=WEBHOOK_MAX_BYTES={{ webhook_bridge_max_bytes }}
+Environment=WEBHOOK_TOKEN_FILE={{ webhook_bridge_config_dir }}/auth.token
+ExecStart=/usr/bin/python3 {{ webhook_bridge_root }}/bridge.py
+Restart=always
+RestartSec=5
+MemoryMax={{ webhook_bridge_memory_max }}
+LogRateLimitIntervalSec=0
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

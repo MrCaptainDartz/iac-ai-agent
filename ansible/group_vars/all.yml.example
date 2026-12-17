@@ -1,128 +1,112 @@
 ---
-# Global variables for the project. Copy this file to 'all.yml' and customize it.
+# Copy to all.yml and fill in deployment-specific values.
 
-# Agent zone configuration
-agent_name: "agent" # The account the agent runs as (lowercase alphanumeric + hyphens)
-agent_ssh_keys: [] # Additional SSH public keys for the agent account
+# Dedicated host account owning /dev/kvm, microsandbox (msb), and host-substituted tokens.
+sandbox_user_name: "sre"
+ssh_allow_tcp_forwarding: false
 
-# SSH Security Configuration
-ssh_allow_tcp_forwarding: false # Set to true if SSH port forwarding/tunneling is needed
-
-# Sources fail2ban never bans: the SSH jail counts a connection that never authenticated as a failure.
-security_hardening_fail2ban_ignoreip: "127.0.0.1/8 ::1"
-
-# Container runtime & gVisor configuration
-gvisor_enabled: true
-gvisor_default: true # gVisor (runsc) as the default OCI runtime for all containers
-podman_gvisor_hostinet: false # Give containers gVisor's host stack, as --network=host needs
-podman_gvisor_netns: "" # Default network mode for every container, in Podman's vocabulary
-
-# Filter the agent zone's outbound traffic by uid — loopback only, name resolution included.
-agent_egress_filter_enabled: true
-
-# Node.js / NVM configuration
-nvm_version: "v0.40.6"
-nvm_node_version: "lts/*" # e.g. "lts/*", "22", "20"
-
-# Python / uv configuration
-uv_python_version: "3.14" # Python version managed by uv (e.g. "3.14", "3.13", "3.12")
-
-# System configuration
-system_timezone_value: "Europe/Paris"
-# False on a VM that does not survive its own reboots: the play then ends on the running kernel.
+system_timezone_value: "Etc/UTC"
 system_reboot_on_kernel_update: true
+essential_packages_extra: []
 
-essential_packages_extra: [] # Additional custom system packages (e.g. ["zsh", "fish"])
-
-# Ollama configuration
-ollama_enabled: true # false if you already have an external inference server
-ollama_signin_required: false # true if you pull models that need interactive OAuth authentication
-
-# Models to pull automatically; <remote-model>:cloud needs ollama_signin_required.
+# Inference (Ollama + LiteLLM loopback gateway)
+ollama_enabled: true
 ollama_models:
-  - qwen3:4b
+  - deepseek-v4.1-flash:1214-cloud
   - qwen3-embedding:0.6b
 
-# Trust zone: the system user that runs components holding a secret, never model-produced code.
-trust_zone_enabled: true
-broker_name: "broker"
-
-# Inference gateway: the agent asks for a role alias, never a provider model. The alias table is REQUIRED.
 inference_gateway_enabled: true
+inference_gateway_version: "1.113.5"
 inference_gateway_port: 4000
-inference_gateway_upstream_url: "http://127.0.0.1:11434" # local provider; closed to the agent zone
-
-# Alias the agent sees -> real provider model; the prefix picks the endpoint (ollama_chat/ or ollama/).
+inference_gateway_upstream_url: "http://127.0.0.1:11434"
 inference_gateway_models:
   - alias: reasoning
-    model: "ollama_chat/qwen3:4b"
+    model: "ollama_chat/deepseek-v4.1-flash:1214-cloud"
   - alias: embedding
     model: "ollama/qwen3-embedding:0.6b"
-#   - alias: reasoning
-#     model: "deepseek/deepseek-v4"
-#     api_key: "<key>"
-
-# litellm's debug stream, prompts included: a debugging aid, not an audit trail (Phase 6 owns the sink).
+  # - alias: cloud-alt
+  #   model: "anthropic/claude-sonnet-4-6"
+  #   api_key: "<key>"
 inference_gateway_debug_logging: false
 
-# L7 egress proxy: the agent zone's only way out, under an allowlist. Off: no web egress at all.
-agent_egress_proxy_enabled: false
-agent_egress_proxy_port: 8080
-
-# [.]host[:port][/path]: a dot covers subdomains, no port means 80 and 443, a path needs level 2.
-agent_egress_proxy_allowlist:
-  - example.com
-  - .githubusercontent.com
-#   - "*"                     # any public host on 80 and 443 (add "*:8443" for another port)
-#   - api.example.com/v1/     # level 2 only: paths are invisible without interception
-
-# Level 2: an internal CA buys path rules and per-request visibility, and breaks certificate pinning.
-agent_egress_proxy_tls_intercept: false
-
-# Kubernetes broker (read-only): a loopback endpoint held by the trust zone, never its token.
+# Kubernetes read-only broker (kubectl proxy on loopback)
 k8s_broker_enabled: false
 k8s_broker_port: 8001
-k8s_broker_kubeconfig_src: "{{ inventory_dir }}/../files/k8s-broker.kubeconfig" # a file, not a variable
+k8s_broker_kubeconfig_src: "{{ inventory_dir }}/../files/k8s-broker.kubeconfig"
 
-# Git broker: branches, push and pull requests from the agent zone, over the forge's own SSH transport.
+# Multi-forge SSH Git broker (API tokens are substituted on the host via msb --secret)
 git_broker_enabled: false
 git_broker_ssh_port: 2222
-git_broker_forge_ssh_user: git
-git_broker_forge_ssh_host: ""            # github.com, gitlab.com, or your Forgejo host
-git_broker_forge_ssh_port: 22            # ssh.github.com serves 443 when 22 is filtered
-git_broker_repos: []                     # only these, as the forge names them: ["owner/repo.git"]
-git_broker_forge_host_key: ""            # ssh-keyscan -p <port> <host>, pinned (see README)
-git_broker_ssh_key_src: "{{ playbook_dir }}/output/git-broker.key" # generated there; point it at a file of yours to supply it
+git_broker_forges: []
+#  - name: forgejo
+#    host: git.example.internal
+#    port: 2222
+#    ssh_user: git
+#    key_src: "{{ playbook_dir }}/output/forgejo-bot.key"
+#    api_token_src: "{{ inventory_dir }}/../files/git-broker.token"
+#    token_env: FORGE_TOKEN
+#    host_key: "[git.example.internal]:2222 ecdsa-sha2-nistp384 AAAA..."
+#    lfs_base: "https://git.example.internal"
+#  - name: github
+#    host: github.com
+#    port: 22
+#    ssh_user: git
+#    key_src: "{{ playbook_dir }}/output/github-bot.key"
+#    api_token_src: "{{ inventory_dir }}/../files/github.token"
+#    token_env: GITHUB_TOKEN
+#    host_key: "github.com ssh-ed25519 AAAA..."
+#    api_hosts:
+#      - api.github.com
 
-# The HTTP half, through the injection proxy: the paths derive from git_broker_repos.
-git_broker_api_upstream: ""              # a bare origin — no path, not even a slash: https://git.example.com
-git_broker_api_repo_prefix: "/api/v1/repos/"   # Forgejo; GitLab: /api/v4/projects/ ; GitHub: /repos/
-git_broker_api_auth_header: "Authorization: token TOKEN"   # GitHub: Bearer <…> ; GitLab: PRIVATE-TOKEN: <…>
-git_broker_api_read_methods: ['GET']
-git_broker_api_proposal_methods: ['GET', 'POST', 'PATCH'] # PATCH: edit or close a PR, the first widening
-git_broker_allow_merge: false            # POST /pulls/N/merge: closed — a merge is a human gesture
-git_broker_merge_whitelist: []           # [] or ["*"] = every declared repo, else those declared here
-# The probe is derived (a GET on the first declared repository) — a request, not a match pattern.
-# git_broker_api_probe: "/api/v1/repos/owner/repo"
-# git_broker_api_probe: "/api/v4/projects/group%2Fproject"
-git_broker_api_ca_src: ""                # a self-signed front: the authority, a file on the control node
-git_broker_lfs_enabled: true
-git_broker_lfs_upstream: "{{ git_broker_api_upstream }}" # GitHub serves LFS on github.com, not its API
-git_broker_lfs_basic_user: ""            # LFS wants Basic <base64(user:token)>: the account's name
-# git_broker_lfs_rewrite_extra: ["https://forge.example.com/"] # if the forge's public name is a third one
+# Persistent SRE KVM microVM (microsandbox / msb)
+sre_sandbox_enabled: true
+sre_sandbox_name: "sre-agent"
+sre_sandbox_msb_version: "0.8.5"
+sre_sandbox_cpus: 4
+sre_sandbox_memory_mb: 4096
+sre_sandbox_root_disk_gb: 16
+sre_sandbox_git_user_name: "SRE Agent"
+sre_sandbox_git_user_email: "sre-agent@local"
 
-# The forge token (API and LFS): a secret, so a file; one line, with no "$" (nginx has no escape for it).
-git_broker_token_src: "{{ inventory_dir }}/../files/git-broker.token"
+# Repositories accessible via git-broker (each gets a forced-command ECDSA P-384 session key)
+sre_sandbox_git_repos: []
+#  - forge: forgejo
+#    repo: owner/gitops-repo
+#    alias: git-broker
 
-# Observability relays: read-only access to what the agent's own systems report (requires token_proxy).
-observability_relay_enabled: false
-observability_relay_prometheus_upstream: ""   # a bare origin: https://prometheus.example.com
-observability_relay_alertmanager_upstream: "" # https://alertmanager.example.com
-observability_relay_grafana_upstream: ""      # https://grafana.example.com
-# Grafana authenticates; Prometheus and Alertmanager have no authentication of their own.
-observability_relay_grafana_token_src: "{{ inventory_dir }}/../files/grafana.token"
+# Read-only observability endpoints (never add Alertmanager; use webhook_bridge + Prometheus /api/v1/alerts)
+sre_observability_prometheus_url: ""
+sre_observability_grafana_url: ""
+sre_observability_grafana_token_src: "{{ inventory_dir }}/../files/grafana.token"
+sre_observability_loki_url: ""
 
-# Token injection proxy: the primitive a broker declares its endpoints into (required by git_broker).
-token_proxy_enabled: false
-token_proxy_port: 8002
-token_proxy_ca_bundle: /etc/ssl/certs/ca-certificates.crt # for an authority the system already trusts
+# Allow Telegram Bot API egress (for future agent gateway)
+sre_sandbox_telegram_enabled: false
+
+# Optional extra public HTTPS hosts or suffixes
+sre_sandbox_allow_hosts: []
+#  - "*.kubernetes.io"
+#  - "docs.k3s.io"
+#  - "raw.githubusercontent.com"
+
+# Enable when any declared forge/observability host resolves to RFC1918 space
+sre_sandbox_allow_private_dns: false
+
+# Optional internal root CA (PEM on control node) trusted by host & msb TLS interception
+sre_internal_ca_src: ""
+
+# Optional Alertmanager webhook bridge (LAN ingress -> loopback into microVM)
+webhook_bridge_enabled: false
+webhook_bridge_bind_host: "0.0.0.0"
+webhook_bridge_port: 8090
+webhook_bridge_allow_cidrs: []
+#  - "192.0.2.0/24"
+# Mandatory Bearer token on control node (auto-generated in output/ if absent)
+webhook_bridge_token_src: "{{ playbook_dir }}/output/webhook-bridge.token"
+webhook_bridge_upstream_port: 8091
+webhook_bridge_upstream_path: "/webhook/alertmanager"
+
+# Optional Grafana Alloy log shipper (host journald -> Loki push)
+alloy_enabled: false
+alloy_loki_url: ""
+# alloy_loki_url: "https://loki.example.com/loki/api/v1/push"

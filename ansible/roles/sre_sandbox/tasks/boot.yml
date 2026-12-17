@@ -1,0 +1,66 @@
+---
+# Boot or reconcile the persistent microVM strictly via sre-sandbox.service so libkrun stays in its cgroup.
+
+- name: Enable persistent SRE microVM systemd service
+  ansible.builtin.systemd_service:
+    name: "{{ sre_sandbox_service_name }}"
+    enabled: true
+    daemon_reload: true
+
+- name: Check whether sre-sandbox.service needs start or restart
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      active="$(systemctl is-active {{ sre_sandbox_service_name }}.service 2>/dev/null || true)"
+      in_cgroup=0
+      grep -q '[0-9]' "/sys/fs/cgroup/system.slice/{{ sre_sandbox_service_name }}.service/cgroup.procs" 2>/dev/null && in_cgroup=1
+      if [ "$active" = "active" ] && [ "$in_cgroup" -eq 1 ] && sudo -u {{ sre_sandbox_user | quote }} -H {{ sre_sandbox_helper | quote }} in-sync >/dev/null 2>&1; then
+        echo OK
+      elif [ "$active" = "active" ]; then
+        echo RESTART
+      else
+        echo START
+      fi
+  register: sre_sandbox_boot_action
+  changed_when: false
+
+- name: Stop any stray microVM started outside sre-sandbox.service before starting unit
+  ansible.builtin.command:
+    cmd: "{{ sre_sandbox_helper }} stop"
+  become: true
+  become_user: "{{ sre_sandbox_user }}"
+  environment:
+    HOME: "/home/{{ sre_sandbox_user }}"
+  when: (sre_sandbox_boot_action.stdout | trim) == 'START'
+  changed_when: false
+  failed_when: false
+
+- name: Start sre-sandbox.service
+  ansible.builtin.systemd_service:
+    name: "{{ sre_sandbox_service_name }}"
+    state: started
+  when: (sre_sandbox_boot_action.stdout | trim) == 'START'
+
+- name: Restart sre-sandbox.service to reconcile spec, image, or cgroup ownership
+  ansible.builtin.systemd_service:
+    name: "{{ sre_sandbox_service_name }}"
+    state: restarted
+  when: (sre_sandbox_boot_action.stdout | trim) == 'RESTART'
+
+- name: Verify sre-sandbox.service owns the running microVM
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      systemctl is-active --quiet {{ sre_sandbox_service_name }}.service
+      grep -q '[0-9]' "/sys/fs/cgroup/system.slice/{{ sre_sandbox_service_name }}.service/cgroup.procs" 2>/dev/null
+      sudo -u {{ sre_sandbox_user | quote }} -H {{ sre_sandbox_helper | quote }} status
+  register: sre_sandbox_boot_status
+  changed_when: false
+
+- name: Assert microVM reports running state
+  ansible.builtin.assert:
+    that:
+      - "'state=running' in (sre_sandbox_boot_status.stdout | default(''))"
+    fail_msg: "sre-sandbox failed to boot cleanly: {{ sre_sandbox_boot_status.stdout | default('') }}"

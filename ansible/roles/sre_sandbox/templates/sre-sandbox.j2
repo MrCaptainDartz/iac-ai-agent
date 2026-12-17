@@ -1,0 +1,322 @@
+{# Compute egress rules, secrets, and env directly in Jinja (no intermediate sandbox.json). #}
+{%- set net_rules = [] -%}
+{%- set secrets = [] -%}
+{%- set guest_env = {} -%}
+{%- set ns = namespace(external=false) -%}
+{%- if inference_gateway_enabled | default(true) -%}
+  {%- set _ = net_rules.append('allow:egress@host:tcp:' ~ (inference_gateway_port | default(4000))) -%}
+  {%- set _ = guest_env.update({
+        'OPENAI_BASE_URL': 'http://host.microsandbox.internal:' ~ (inference_gateway_port | default(4000)) ~ '/v1',
+        'OPENAI_API_KEY': 'gateway'
+      }) -%}
+{%- endif -%}
+{%- if k8s_broker_enabled | default(false) -%}
+  {%- set _ = net_rules.append('allow:egress@host:tcp:' ~ (k8s_broker_port | default(8001))) -%}
+  {%- set _ = guest_env.update({'KUBECONFIG': '/root/.kube/config'}) -%}
+{%- endif -%}
+{%- if git_broker_enabled | default(false) -%}
+  {%- set _ = net_rules.append('allow:egress@host:tcp:' ~ (git_broker_ssh_port | default(2222))) -%}
+  {%- for forge in git_broker_forges | default([]) -%}
+    {%- set _ = net_rules.append('allow:egress@' ~ forge.host ~ ':tcp:443') -%}
+    {%- set ns.external = true -%}
+    {%- set allow_hosts_for_secret = [forge.host] -%}
+    {%- for ah in forge.api_hosts | default([]) -%}
+      {%- set _ = net_rules.append('allow:egress@' ~ ah ~ ':tcp:443') -%}
+      {%- if ah not in allow_hosts_for_secret -%}
+        {%- set _ = allow_hosts_for_secret.append(ah) -%}
+      {%- endif -%}
+    {%- endfor -%}
+    {%- if forge.lfs_base | default('') | length > 0 -%}
+      {%- set lfs_scheme = (forge.lfs_base.split('://', 1)[0] | lower) if '://' in forge.lfs_base else 'https' -%}
+      {%- set lfs_rest = (forge.lfs_base.split('://', 1)[1] if '://' in forge.lfs_base else forge.lfs_base).split('/', 1)[0] -%}
+      {%- set lfs_host = lfs_rest.split(':', 1)[0] -%}
+      {%- set lfs_port = (lfs_rest.split(':', 1)[1] | int) if ':' in lfs_rest else (80 if lfs_scheme == 'http' else 443) -%}
+      {%- set _ = net_rules.append('allow:egress@' ~ lfs_host ~ ':tcp:' ~ lfs_port) -%}
+      {%- if lfs_host not in allow_hosts_for_secret -%}
+        {%- set _ = allow_hosts_for_secret.append(lfs_host) -%}
+      {%- endif -%}
+    {%- endif -%}
+    {%- if forge.api_token_src | default('') | length > 0 -%}
+      {%- set t_env = forge.token_env | default('FORGE_TOKEN') -%}
+      {%- set _ = secrets.append({
+            'env': t_env,
+            'file': sre_sandbox_tokens_dir ~ '/' ~ t_env ~ '.token',
+            'spec': t_env ~ '@' ~ (allow_hosts_for_secret | join(','))
+          }) -%}
+    {%- endif -%}
+  {%- endfor -%}
+{%- endif -%}
+{%- set obs_urls = [
+      ('PROMETHEUS_URL', sre_observability_prometheus_url | default('')),
+      ('GRAFANA_URL', sre_observability_grafana_url | default('')),
+      ('LOKI_URL', sre_observability_loki_url | default(''))
+    ] -%}
+{%- for env_key, raw_url in obs_urls -%}
+  {%- if raw_url | length > 0 -%}
+    {%- set scheme = (raw_url.split('://', 1)[0] | lower) if '://' in raw_url else 'https' -%}
+    {%- set authority = (raw_url.split('://', 1)[1] if '://' in raw_url else raw_url).split('/', 1)[0] -%}
+    {%- set obs_host = authority.split(':', 1)[0] -%}
+    {%- set obs_port = (authority.split(':', 1)[1] | int) if ':' in authority else (80 if scheme == 'http' else 443) -%}
+    {%- set _ = net_rules.append('allow:egress@' ~ obs_host ~ ':tcp:' ~ obs_port) -%}
+    {%- set _ = guest_env.update({env_key: raw_url}) -%}
+    {%- set ns.external = true -%}
+    {%- if env_key == 'GRAFANA_URL' and (sre_observability_grafana_token_src | default('') | length > 0) -%}
+      {%- set _ = secrets.append({
+            'env': 'GRAFANA_TOKEN',
+            'file': sre_sandbox_tokens_dir ~ '/GRAFANA_TOKEN.token',
+            'spec': 'GRAFANA_TOKEN@' ~ obs_host
+          }) -%}
+    {%- endif -%}
+  {%- endif -%}
+{%- endfor -%}
+{%- if sre_sandbox_telegram_enabled | default(false) -%}
+  {%- set _ = net_rules.append('allow:egress@api.telegram.org:tcp:443') -%}
+  {%- set ns.external = true -%}
+{%- endif -%}
+{%- for entry in sre_sandbox_allow_hosts | default([]) -%}
+  {%- if ':' in entry -%}
+    {%- set _ = net_rules.append('allow:egress@' ~ entry.split(':', 1)[0] ~ ':tcp:' ~ entry.split(':', 1)[1]) -%}
+  {%- else -%}
+    {%- set _ = net_rules.append('allow:egress@' ~ entry ~ ':tcp:443') -%}
+  {%- endif -%}
+  {%- set ns.external = true -%}
+{%- endfor -%}
+{%- set unique_net_rules = [] -%}
+{%- for r in net_rules -%}
+  {%- if r not in unique_net_rules -%}
+    {%- set _ = unique_net_rules.append(r) -%}
+  {%- endif -%}
+{%- endfor -%}
+{%- set repo_slugs = [] -%}
+{%- for r in sre_sandbox_git_repos | default([]) -%}
+  {%- set clean = r.repo | regex_replace('\.git$', '') -%}
+  {%- set raw = (r.forge ~ '-' ~ clean) | lower | regex_replace('[^a-z0-9]+', '-') | regex_replace('^-+|-+$', '') -%}
+  {%- set slug = (raw[:27] ~ '-' ~ ((r.forge ~ ':' ~ clean) | hash('sha256'))[:8]) if (raw | length > 36) else raw -%}
+  {%- set _ = repo_slugs.append(slug) -%}
+{%- endfor -%}
+{%- set tls_intercept = (ns.external or (secrets | length > 0)) -%}
+{%- set ca_path = ('/usr/local/share/ca-certificates/' ~ sre_internal_ca_name ~ '.crt') if (sre_internal_ca_src | default('') | length > 0) else '' -%}
+#!/bin/bash
+# Lifecycle manager for the persistent SRE Agent microsandbox microVM (Ansible Managed).
+set -euo pipefail
+
+MSB={{ sre_sandbox_msb_binary | quote }}
+NAME={{ sre_sandbox_name | quote }}
+IMAGE={{ sre_sandbox_image | quote }}
+NET_CONF={{ sre_sandbox_msb_network_config | quote }}
+GITCONFIG={{ (sre_sandbox_config_dir ~ '/gitconfig') | quote }}
+SKILLS_DIR={{ sre_sandbox_skills_dir | quote }}
+KUBECONFIG_HOST={{ (k8s_broker_sandbox_kubeconfig | default('/etc/sre/kubeconfig')) | quote }}
+STATE_DIR={{ sre_sandbox_state_dir | quote }}
+SSH_DIR="${STATE_DIR}/ssh"
+WORKSPACE_DIR={{ sre_sandbox_workspace_dir | quote }}
+MSB_HOME={{ sre_sandbox_msb_home | quote }}
+SANDBOX_USER={{ sre_sandbox_user | quote }}
+CA_PATH={{ ca_path | quote }}
+LOCK_FILE="${STATE_DIR}/.lock"
+FP_FILE="${STATE_DIR}/.fingerprint"
+export MSB_LIBKRUNFW_PATH={{ sre_sandbox_msb_libkrunfw | quote }}
+export MSB_SECRET_STORE=file
+
+cd /
+
+say() { printf 'sre-sandbox: %s\n' "$*" >&2; }
+die() { printf 'sre-sandbox: %s\n' "$1" >&2; exit "${2:-1}"; }
+
+[ "$(id -u)" -ne 0 ] || die "run as ${SANDBOX_USER} (e.g. sudo -u ${SANDBOX_USER} -H sre-sandbox $*)" 2
+
+usage() {
+  echo "usage: sre-sandbox up | recreate | stop | status | in-sync | shell | exec -- <cmd...>" >&2
+  exit 2
+}
+
+# Export host-side secret tokens only into child msb env; close FD 8 so libkrun never inherits flock.
+run_msb_with_secrets() {
+  (
+    exec 8>&-
+{% for sec in secrets %}
+    if [ -r {{ sec.file | quote }} ]; then
+      val="$(<{{ sec.file | quote }})"
+      val="${val%$'\n'}"; val="${val%$'\r'}"
+      export {{ sec.env }}="${val}"
+    fi
+{% endfor %}
+    exec "$MSB" "$@"
+  )
+}
+
+# Capture full stdout before parsing (msb aborts with SIGABRT on a closed stdout pipe).
+vm_state() {
+  local out
+  out="$("$MSB" list 2>/dev/null || true)"
+  printf '%s\n' "$out" | awk -v n="$NAME" '$1 == n { print $3; exit }'
+}
+
+image_digest() {
+  local out
+  out="$("$MSB" image inspect "$IMAGE" 2>/dev/null || true)"
+  printf '%s\n' "$out" | awk '$1 == "Digest:" { d = $2 } END { print d }'
+}
+
+compute_fingerprint() {
+  local digest="$1"
+  {
+    printf 'digest=%s\n' "$digest"
+    sha256sum "$0"
+    [ -r "$NET_CONF" ] && sha256sum "$NET_CONF"
+    [ -r "$GITCONFIG" ] && sha256sum "$GITCONFIG"
+{% if k8s_broker_enabled | default(false) %}
+    [ -r "$KUBECONFIG_HOST" ] && sha256sum "$KUBECONFIG_HOST"
+{% endif %}
+{% if git_broker_enabled | default(false) %}
+    [ -r "${SSH_DIR}/config" ] && sha256sum "${SSH_DIR}/config"
+    [ -r "${SSH_DIR}/known_hosts" ] && sha256sum "${SSH_DIR}/known_hosts"
+{% for slug in repo_slugs %}
+    [ -r "${SSH_DIR}/id_{{ slug }}" ] && sha256sum "${SSH_DIR}/id_{{ slug }}"
+{% endfor %}
+{% endif %}
+    [ -n "$CA_PATH" ] && [ -r "$CA_PATH" ] && sha256sum "$CA_PATH"
+{% for sec in secrets %}
+    if [ -r {{ sec.file | quote }} ]; then
+      printf 'secret={{ sec.env }}:%s\n' "$(stat -c '%Y:%s' {{ sec.file | quote }})"
+    fi
+{% endfor %}
+  } | sha256sum | awk '{print $1}'
+}
+
+build_and_create() {
+  local digest="$1" fp="$2"
+  local root_disk_spec="{{ sre_sandbox_root_disk_gb }}G"
+  [ "$(stat -f -c %T "$MSB_HOME" 2>/dev/null || true)" = "xfs" ] && root_disk_spec="flat:{{ sre_sandbox_root_disk_gb }}G"
+
+  local -a msb_args=(
+    create "$IMAGE"
+    --name "$NAME"
+    --pull never
+    --conf "$NET_CONF"
+    --root-disk "$root_disk_spec"
+    --cpus {{ sre_sandbox_cpus }}
+    --memory {{ sre_sandbox_memory_mb }}M
+    --thp madvise
+    --nested-virt false
+    --net-default-egress deny
+    --dns-nameserver 127.0.0.53
+    --mount-dir "${WORKSPACE_DIR}:/workspace"
+    --mount-dir "${SKILLS_DIR}:/etc/sre-skills:ro,uid=0,gid=0"
+    --mount-file "${GITCONFIG}:/root/.gitconfig:ro"
+{% for rule in unique_net_rules %}
+    --net-rule {{ rule | quote }}
+{% endfor %}
+{% if k8s_broker_enabled | default(false) %}
+    --mount-file "${KUBECONFIG_HOST}:/root/.kube/config:ro"
+{% endif %}
+{% if git_broker_enabled | default(false) %}
+    --mount-file "${SSH_DIR}/config:/root/.ssh/config:ro"
+    --mount-file "${SSH_DIR}/known_hosts:/root/.ssh/known_hosts:ro"
+{% for slug in repo_slugs %}
+    --mount-file "${SSH_DIR}/id_{{ slug }}:/root/.ssh/id_{{ slug }}:ro"
+{% endfor %}
+{% endif %}
+{% if sre_sandbox_allow_private_dns | default(false) %}
+    --no-dns-rebind-protection
+{% endif %}
+{% if tls_intercept %}
+    --tls-intercept
+{% endif %}
+{% if secrets | length > 0 %}
+{% for sec in secrets %}
+    --secret {{ sec.spec | quote }}
+{% endfor %}
+    --secret-violation-action block-and-log
+{% endif %}
+{% for k, v in guest_env | dictsort %}
+    -e {{ (k ~ '=' ~ v) | quote }}
+{% endfor %}
+{% if webhook_bridge_enabled | default(false) %}
+    -p {{ ('127.0.0.1:' ~ (webhook_bridge_upstream_port | default(8091)) ~ ':' ~ (webhook_bridge_upstream_port | default(8091))) | quote }}
+{% endif %}
+  )
+
+  say "creating microVM $NAME from $IMAGE (${digest:0:19})"
+  run_msb_with_secrets "${msb_args[@]}" >&2 || die "msb create failed" 3
+  printf '%s\n' "$fp" > "${FP_FILE}.tmp" && mv -f "${FP_FILE}.tmp" "$FP_FILE"
+}
+
+stop_vm() {
+  local st
+  st="$(vm_state 8>&-)"
+  if [ "$st" = "running" ] || [ "$st" = "paused" ]; then
+    "$MSB" stop -t 15 "$NAME" >&2 8>&- || "$MSB" stop --force "$NAME" >&2 8>&- || true
+  fi
+}
+
+cmd_up() {
+  local force_recreate="${1:-0}"
+  mkdir -p "$STATE_DIR" "$WORKSPACE_DIR" "$SSH_DIR"
+  exec 8>"$LOCK_FILE"
+  flock 8
+
+  local digest fp cur_state cur_fp=""
+  digest="$(image_digest)"
+  [ -n "$digest" ] || die "image $IMAGE is not loaded in msb — run sre-image-build first" 3
+  fp="$(compute_fingerprint "$digest")"
+  [ -r "$FP_FILE" ] && cur_fp="$(<"$FP_FILE")"
+  cur_state="$(vm_state)"
+
+  if [ "$force_recreate" -eq 0 ] && [ "$cur_state" = "running" ] && [ "$cur_fp" = "$fp" ]; then
+    say "$NAME already running and unchanged"
+    return 0
+  fi
+
+  if [ "$force_recreate" -eq 0 ] && [ -n "$cur_state" ] && [ "$cur_fp" = "$fp" ]; then
+    say "starting existing microVM $NAME (state=$cur_state)"
+    run_msb_with_secrets resume "$NAME" >/dev/null 2>&1 \
+      || run_msb_with_secrets start "$NAME" >&2 \
+      || die "failed to start $NAME" 3
+    return 0
+  fi
+
+  if [ -n "$cur_state" ]; then
+    say "recreating microVM $NAME (spec or image changed)"
+    stop_vm
+    "$MSB" rm -f "$NAME" >&2 8>&- || true
+  fi
+  build_and_create "$digest" "$fp"
+}
+
+cmd_in_sync() {
+  local digest fp cur_state cur_fp=""
+  digest="$(image_digest)"
+  [ -n "$digest" ] || exit 1
+  fp="$(compute_fingerprint "$digest")"
+  [ -r "$FP_FILE" ] && cur_fp="$(<"$FP_FILE")"
+  cur_state="$(vm_state)"
+  [ "$cur_state" = "running" ] && [ "$cur_fp" = "$fp" ]
+}
+
+cmd_stop() {
+  mkdir -p "$STATE_DIR"
+  exec 8>"$LOCK_FILE"
+  flock 8
+  stop_vm
+  say "$NAME stopped"
+}
+
+cmd_status() {
+  local st digest
+  st="$(vm_state)"
+  digest="$(image_digest)"
+  printf 'name=%s state=%s image=%s digest=%s workspace=%s\n' \
+    "$NAME" "${st:-absent}" "$IMAGE" "${digest:-unknown}" "$WORKSPACE_DIR"
+}
+
+case "${1:-}" in
+  up|start)        cmd_up 0 ;;
+  recreate)        cmd_up 1 ;;
+  stop)            cmd_stop ;;
+  status)          cmd_status ;;
+  in-sync)         cmd_in_sync ;;
+  shell)           exec "$MSB" exec -t "$NAME" -- /bin/bash -l ;;
+  exec)            shift; [ "${1:-}" = "--" ] && shift; [ "$#" -gt 0 ] || usage; exec "$MSB" exec "$NAME" -- "$@" ;;
+  *)               usage ;;
+esac

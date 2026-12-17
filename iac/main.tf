@@ -21,6 +21,8 @@ resource "proxmox_virtual_environment_file" "vendor_config" {
   content_type = "snippets"
   datastore_id = coalesce(var.snippet_datastore_id, var.image_datastore_id)
   node_name    = each.key
+  # Always overwrite so a fresh state can regenerate the snippet cleanly.
+  overwrite = true
 
   source_raw {
     data      = <<EOF
@@ -51,6 +53,7 @@ resource "proxmox_virtual_environment_vm" "ubuntu_vm" {
 
   machine         = each.value.machine_type
   bios            = each.value.bios
+  scsi_hardware   = "virtio-scsi-single"
   keyboard_layout = each.value.keyboard_layout
 
   # EFI disk required if UEFI (ovmf)
@@ -89,6 +92,22 @@ resource "proxmox_virtual_environment_vm" "ubuntu_vm" {
     iothread     = each.value.disk_iothread
     backup       = each.value.disk_backup
     file_format  = each.value.disk_file_format
+  }
+
+  # Dedicated XFS reflink disk for microsandbox (/home/<sandbox_user>/.microsandbox).
+  dynamic "disk" {
+    for_each = each.value.msb_disk_size_gb > 0 ? [1] : []
+    content {
+      datastore_id = coalesce(each.value.msb_disk_datastore_id, each.value.disk_datastore_id)
+      interface    = each.value.msb_disk_interface
+      size         = each.value.msb_disk_size_gb
+      discard      = each.value.disk_discard
+      ssd          = each.value.disk_ssd
+      iothread     = each.value.disk_iothread
+      backup       = each.value.msb_disk_backup
+      file_format  = each.value.disk_file_format
+      serial       = "sre-msb"
+    }
   }
 
   # Dynamic network interfaces
@@ -151,8 +170,7 @@ resource "proxmox_virtual_environment_vm" "ubuntu_vm" {
     type = each.value.vga_type
   }
 
-  # Virtio-RNG device (hardware entropy source for the guest kernel).
-  # Set rng_source = null in vm_config to disable the device.
+  # Virtio-RNG hardware entropy device (set rng_source = null in vm_config to disable).
   dynamic "rng" {
     for_each = each.value.rng_source != null ? [each.value.rng_source] : []
     content {

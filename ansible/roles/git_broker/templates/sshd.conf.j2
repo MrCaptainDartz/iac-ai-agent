@@ -4,12 +4,11 @@ ListenAddress 127.0.0.1
 HostKey {{ git_broker_host_key }}
 PidFile /run/{{ git_broker_service_name }}/sshd.pid
 AllowUsers {{ git_broker_user }}
-AuthorizedKeysFile {{ git_broker_home }}/.ssh/authorized_keys
-# The trust zone user has no password: sshd refuses a locked account unless PAM carries the check.
+AuthorizedKeysFile {{ git_broker_authorized_keys }}
+# The broker user has no password: sshd refuses a locked account unless PAM carries the check.
 UsePAM yes
 PasswordAuthentication no
 PubkeyAuthentication yes
-# Pinned: under UsePAM yes, keyboard-interactive stays offered unless it is refused by name.
 KbdInteractiveAuthentication no
 AuthenticationMethods publickey
 PermitRootLogin no
@@ -20,8 +19,11 @@ AllowStreamLocalForwarding no
 PermitTunnel no
 PermitUserEnvironment no
 X11Forwarding no
-# Protocol v2 travels in this variable: accepted here, forwarded upstream by the relay.
 AcceptEnv GIT_PROTOCOL
-# The only possible source is this VM: the penalty would lock the agent out of its own broker.
 PerSourcePenalties no
 LogLevel VERBOSE
+
+# Keep OpenSSH PQ defaults (mlkem768x25519-sha256, sntrup761x25519-sha512) while dropping weak/256-bit-only fallbacks.
+KexAlgorithms -ecdh-sha2-nistp256,curve25519-sha256,curve25519-sha256@libssh.org
+Ciphers -aes128-*,aes192-*,*-ctr
+MACs -*sha1*,umac-64*,hmac-sha2-256,hmac-sha2-512,umac-128@openssh.com

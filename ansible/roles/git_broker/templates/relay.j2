@@ -1,59 +1,92 @@
 #!/bin/bash
-# Git broker relay (Ansible Managed): the broker user's shell, so the request arrives as argv[2].
-cmd="${2:-}"
-# No globbing: the request is an agent's, and it is replayed nowhere as it arrived.
-set -f
-set -- $cmd
-verb="${1:-}"
-path="${2:-}"
-path="${path#\'}"
-path="${path%\'}"
-allowed="{{ git_broker_repo_paths | join(' ') }}"
+# Forced-command SSH Git relay: enforces repo/verb scope, answers LFS with a placeholder, and proxies upstream.
+
+self="$0"
+raw="${2:-}"
 
 refuse() {
-  logger -t git-broker "refused: ${cmd:0:120}"
+  local msg="$*"
+  logger -t git-broker "refused: ${msg:0:160}"
   echo "git-broker: refused" >&2
   exit 1
 }
 
+forge=""
+repo=""
+
+# Parse `<this script> -c '<forced command>'` from sshd with globbing disabled.
+if [ "${1:-}" = "-c" ] && [ "${raw%% *}" = "$self" ]; then
+  set -f
+  set -- $raw
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --forge) forge="${2:-}"; shift 2 || refuse "missing value for --forge" ;;
+      --repo) repo="${2:-}"; shift 2 || refuse "missing value for --repo" ;;
+      *) refuse "unknown forced-command option: $1" ;;
+    esac
+  done
+  cmd="${SSH_ORIGINAL_COMMAND:-}"
+else
+  refuse "no forced command: this front serves keys, not sessions"
+fi
+
+[ -n "$forge" ] && [ -n "$repo" ] || refuse "forced command without --forge and --repo"
+[[ "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || refuse "invalid repo"
+[ -n "$cmd" ] || refuse "empty request"
+
 # One verb, one repository, no third word: an argument the relay does not model is an argument refused.
+set -f
+set -- $cmd
+verb="${1:-}"
+path="${2:-}"
 case "$verb" in
-  git-upload-pack|git-receive-pack) [ "$#" -eq 2 ] || refuse ;;
-  git-lfs-authenticate) [ "$#" -eq 3 ] || refuse ;;
-  *) refuse ;;
+  git-upload-pack|git-receive-pack) [ "$#" -eq 2 ] || refuse "arity" ;;
+  git-lfs-authenticate) [ "$#" -eq 3 ] || refuse "arity" ;;
+  *) refuse "verb $verb" ;;
 esac
 
-# git sends the ssh:// path with a leading slash and the scp form without, the suffix is optional.
-canonical="${path#/}"
-canonical="${canonical%.git}"
-found=0
-target=""
-for p in $allowed; do
-  entry="${p#/}"
-  entry="${entry%.git}"
-  if [ -n "$canonical" ] && [ "$canonical" = "$entry" ]; then found=1; target="$p"; fi
-done
-[ "$found" = 1 ] || refuse
+# Normalize leading slash and optional .git suffix before comparing repos.
+canonical() { local p="${1#\'}"; p="${p%\'}"; p="${p#/}"; printf '%s' "${p%.git}"; }
+[ "$(canonical "$path")" = "$(canonical "$repo")" ] \
+  || refuse "repository ${path:0:80} is not the one this key reaches"
 
-# LFS asks the SSH server where its endpoint is: the answer is an address, never a credential.
+# Return LFS HTTPS endpoint with a placeholder token substituted by msb outside the guest.
 if [ "$verb" = "git-lfs-authenticate" ]; then
   case "${3:-}" in
     download|upload) ;;
-    *) refuse ;;
+    *) refuse "lfs operation ${3:-none}" ;;
   esac
-{% if not (git_broker_lfs_deployed | bool) %}
-  # No LFS endpoint deployed: an address would be dead, and there is no credential to inject.
-  refuse
+  case "$forge" in
+{% for forge in git_broker_forges %}
+    {{ forge.name }})
+{% if forge.lfs_base | default('') | length > 0 %}
+{% set _lfs_placeholder = '$MSB_' ~ (forge.token_env | default('FORGE_TOKEN')) %}
+      printf '{"href":"%s/%s/info/lfs","header":{"Authorization":"Basic %s"},"expires_at":"%s"}\n' \
+        '{{ forge.lfs_base | regex_replace('/+$', '') }}' "$repo" \
+        '{{ (_lfs_placeholder ~ ":") | b64encode }}' \
+        "$(date -u -d '+{{ git_broker_lfs_expiry_seconds }} seconds' +%Y-%m-%dT%H:%M:%SZ)"
+      exit 0
 {% else %}
-  printf '{"href":"http://127.0.0.1:{{ git_broker_http_port }}%s/info/lfs","expires_in":3600}\n' "$target"
-  exit 0
+      refuse "forge {{ forge.name }} declares no lfs_base: LFS is not served"
 {% endif %}
+      ;;
+{% endfor %}
+    *) refuse "forge ${forge} is not declared" ;;
+  esac
 fi
 
-# The upstream session is re-originated here: the deployment key never leaves the trust zone.
-exec ssh -F /dev/null -i {{ git_broker_ssh_key }} \
-  -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
-  -o UserKnownHostsFile={{ git_broker_known_hosts }} -o SendEnv=GIT_PROTOCOL \
-  -o ClearAllForwardings=yes \
-  -p {{ git_broker_forge_ssh_port }} {{ git_broker_forge_ssh_user }}@{{ git_broker_forge_ssh_host }} \
-  "$verb '$target'"
+# The upstream session is re-originated with this forge's key: no credential ever travels down.
+case "$forge" in
+{% for forge in git_broker_forges %}
+  {{ forge.name }})
+    exec ssh -F /dev/null -i {{ git_broker_home }}/.ssh/forge-{{ forge.name }} \
+      -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+      -o UserKnownHostsFile={{ git_broker_known_hosts }} -o SendEnv=GIT_PROTOCOL \
+      -o ClearAllForwardings=yes \
+      -p {{ forge.port | default(22) }} {{ forge.ssh_user | default('git') }}@{{ forge.host }} \
+      "$verb '{{ forge.repo_prefix | default('') }}${repo}'"
+    ;;
+{% endfor %}
+  *) refuse "forge ${forge} is not declared" ;;
+esac

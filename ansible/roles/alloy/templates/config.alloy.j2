@@ -1,0 +1,43 @@
+// Grafana Alloy host journald shipper to Loki (Ansible Managed).
+
+logging {
+  level  = "{{ alloy_log_level | default('warn') }}"
+  format = "logfmt"
+}
+
+discovery.relabel "journal" {
+  targets = []
+  rule {
+    source_labels = ["__journal__systemd_unit"]
+    target_label  = "unit"
+  }
+  rule {
+    source_labels = ["__journal__transport"]
+    target_label  = "transport"
+  }
+  rule {
+    source_labels = ["__journal_syslog_identifier"]
+    target_label  = "syslog_identifier"
+  }
+  rule {
+    target_label = "job"
+    replacement  = "sre-host-journal"
+  }
+}
+
+loki.source.journal "system" {
+  forward_to    = [loki.write.loki.receiver]
+  relabel_rules = discovery.relabel.journal.rules
+  labels        = { host = "{{ inventory_hostname }}" }
+}
+
+loki.write "loki" {
+  endpoint {
+    url                 = "{{ alloy_loki_url }}"
+    batch_wait          = "5s"
+    batch_size          = "1MiB"
+    min_backoff_period  = "5s"
+    max_backoff_period  = "1m"
+    max_backoff_retries = 3
+  }
+}

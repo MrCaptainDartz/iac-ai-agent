@@ -1,0 +1,44 @@
+---
+audit_sandbox_user: "{{ sandbox_user_name | default('sre') }}"
+audit_sandbox_helper: "{{ sre_sandbox_helper | default('/usr/local/bin/sre-sandbox') }}"
+audit_sandbox_service: "{{ sre_sandbox_service_name | default('sre-sandbox') }}"
+
+# Host secret directories that sandbox_user must NEVER be able to read.
+audit_secret_dirs: >-
+  {{ (['/var/lib/' ~ (inference_gateway_user | default('infer-gateway')),
+       inference_gateway_config_dir | default('/etc/inference-gateway')]
+      if (inference_gateway_enabled | default(true)) else [])
+     + (['/var/lib/' ~ (k8s_broker_user | default('k8s-broker')),
+         k8s_broker_kubeconfig_dir | default('/etc/k8s-broker')]
+        if (k8s_broker_enabled | default(false)) else [])
+     + (['/var/lib/' ~ (git_broker_user | default('git-broker')),
+         git_broker_config_dir | default('/etc/git-broker')]
+        if (git_broker_enabled | default(false)) else [])
+     + (['/var/lib/' ~ (webhook_bridge_user | default('webhook-bridge')),
+         webhook_bridge_config_dir | default('/etc/webhook-bridge')]
+        if (webhook_bridge_enabled | default(false)) else []) }}
+
+# Hardened host systemd units checked for NoNewPrivileges=yes & ProtectSystem=strict.
+audit_units: >-
+  {{ ([inference_gateway_service_name | default('inference-gateway')]
+      if (inference_gateway_enabled | default(true)) else [])
+     + ([k8s_broker_service_name | default('k8s-broker')]
+        if (k8s_broker_enabled | default(false)) else [])
+     + ([git_broker_service_name | default('git-broker-ssh')]
+        if (git_broker_enabled | default(false)) else [])
+     + ([webhook_bridge_service_name | default('webhook-bridge')]
+        if (webhook_bridge_enabled | default(false)) else []) }}
+
+# Expected non-loopback (LAN/public) listening TCP ports.
+audit_public_expected_ports: >-
+  {{ ['22']
+     + ([webhook_bridge_port | default(8090) | string]
+        if ((webhook_bridge_enabled | default(false))
+            and ((webhook_bridge_bind_host | default('0.0.0.0')) not in ['127.0.0.1', '::1', 'localhost']))
+        else []) }}
+
+audit_gateway_admin_probes:
+  - GET/metrics
+  - POST/key/generate
+  - POST/model/new
+  - POST/health/test_connection

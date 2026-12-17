@@ -1,415 +1,264 @@
 ---
-# Git proposals from the agent zone: the deployment key stays in the trust zone, one session at a time.
+# Loopback SSH Git relay holding forge keys; Ansible renders per-repo keys and authorized_keys directly.
 
-- name: Assert the trust zone is deployed
-  ansible.builtin.assert:
-    that:
-      - trust_zone_enabled | default(false)
-    fail_msg: >-
-      git_broker_enabled is true but trust_zone_enabled is false. The broker holds a deployment key:
-      it runs under a trust zone user, never under the agent uid.
-  when: git_broker_enabled | default(false)
-
-# sshd hands the command to the user's shell, and trust_zone rewrites its own user's shell: one uid each.
-- name: Assert the broker user is a trust zone user of its own
+- name: Assert broker account, forges, and unique token_env declarations are valid
+  vars:
+    token_envs: "{{ git_broker_forges | selectattr('api_token_src', 'defined') | selectattr('api_token_src', 'truthy') | map(attribute='token_env', default='FORGE_TOKEN') | list }}"
   ansible.builtin.assert:
     that:
       - git_broker_user is match('^[a-z0-9-]+$')
-      - git_broker_user != git_broker_agent_name
-      - git_broker_user != (trust_zone_user | default(broker_name | default('broker')))
-      # This account's shell becomes the relay and its home this broker's: never an account you log in as.
-      - git_broker_user != 'root'
-      - git_broker_user != (ansible_user | default(''))
-    fail_msg: >-
-      git_broker_user must be a lowercase system user, distinct from the agent user, from the uid
-      the other components share, and from root or the account this play connects as: the role makes
-      it the relay's shell and gives it this broker's home.
-  when: git_broker_enabled | default(false)
+      - git_broker_user not in [git_broker_sandbox_user, inference_gateway_user | default('infer-gateway'), k8s_broker_user | default('k8s-broker'), 'root', ansible_user | default('')]
+      - git_broker_forges | length > 0
+      - git_broker_forges | map(attribute='name') | unique | length == git_broker_forges | length
+      - git_broker_forges | map(attribute='name') | select('search', '[^a-z0-9-]') | length == 0
+      - (token_envs | unique | length) == (token_envs | length)
+    fail_msg: "Invalid git_broker account, duplicate forge names, or colliding token_env names."
 
-- name: Assert that the forge endpoint and the repositories are declared
+- name: Assert forge host, lfs_base, token_env, and key_src on each forge
+  vars:
+    msb_groups: ['any', 'host', 'meta', 'metadata', 'private', 'public', 'loopback', 'link-local', 'link_local', 'multicast', 'dns']
   ansible.builtin.assert:
     that:
-      - git_broker_forge_ssh_host | length > 0
-      - git_broker_forge_ssh_user | length > 0
-      - git_broker_repos | length > 0
-      - git_broker_forge_host_key | length > 0
-      - git_broker_ssh_key_src | length > 0
-      - (lookup('ansible.builtin.file', git_broker_ssh_key_src | default('/nonexistent'), errors='ignore') | default('', true) | trim | length) > 0
-    fail_msg: >-
-      git_broker_enabled is true but the forge endpoint, the repositories, the forge host key or the
-      deployment key is missing or unreadable. See the README, or set the flag to false.
-  when: git_broker_enabled | default(false)
+      - item.host is string and (item.host | lower not in msb_groups) and (item.host is not search('[\s,:]'))
+      - item.host_key is string and (item.host_key | length > 0)
+      - item.lfs_base | default('') | length == 0 or item.lfs_base is match('^https://[^/]+')
+      - (item.token_env | default('FORGE_TOKEN')) is match('^[A-Z][A-Z0-9_]*$')
+      - (lookup('ansible.builtin.file', item.key_src, errors='ignore') | default('', true) | trim | length) > 0
+    fail_msg: "Invalid forge configuration or missing key_src on forge '{{ item.name }}'."
+  loop: "{{ git_broker_forges }}"
+  loop_control:
+    label: "{{ item.name }}"
 
-# The relay rebuilds its command from these words and the proxy builds paths from them: one shape only.
-- name: Assert the declared repositories are shaped for the relay and for the proxy
+- name: Assert every declared sre_sandbox_git_repos entry references a valid forge, repo, and alias
+  vars:
+    forge_names: "{{ git_broker_forges | map(attribute='name') | list }}"
   ansible.builtin.assert:
     that:
-      - git_broker_repos | type_debug == 'list'
-      - git_broker_merge_whitelist | type_debug == 'list'
-      - git_broker_repos | select('search', '[^A-Za-z0-9._/-]') | length == 0
-      - git_broker_repos | select('search', '/$') | length == 0
-      - (git_broker_repos | map('regex_replace', '^/', '') | map('regex_replace', '\.git$', '') | unique | length) == (git_broker_repos | length)
-      - >-
-        (git_broker_api_read_locations + git_broker_api_proposal_locations + git_broker_lfs_locations) | unique | length
-        == (git_broker_api_read_locations + git_broker_api_proposal_locations + git_broker_lfs_locations) | length
-      - >-
-        (git_broker_merge_whitelist | map('regex_replace', '^/', '') | map('regex_replace', '\.git$', '')
-         | difference(['*'] + git_broker_api_repo_names) | list | length) == 0
-    fail_msg: >-
-      git_broker_repos and git_broker_merge_whitelist are YAML lists — a string would be iterated
-      character by character, one repository per letter. Every entry of git_broker_repos must be made
-      of letters, digits, '.', '_', '/' and '-', must
-      not end with a slash, and no two entries may share a repository name or derive one location —
-      the read, proposal and LFS paths of a repository do not overlap. A space or a quote breaks the
-      command the relay rebuilds, and two identical locations make nginx refuse to start — the whole
-      proxy, not that entry. Every entry of git_broker_merge_whitelist is '*' or a repository declared
-      above.
-  when: git_broker_enabled | default(false)
+      - item.forge in forge_names
+      - (item.repo | regex_replace('\.git$', '')) is match('^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$')
+      - item.alias is not defined or item.alias is match('^[A-Za-z0-9][A-Za-z0-9._-]*$')
+    fail_msg: "Invalid sre_sandbox_git_repos entry {{ item }} (unknown forge, invalid owner/repo, or invalid alias)."
+  loop: "{{ sre_sandbox_git_repos | default([]) }}"
 
-- name: Create the trust zone user for the broker
+- name: Create dedicated git-broker account
   ansible.builtin.user:
     name: "{{ git_broker_user }}"
-    comment: "Git broker trust zone user"
+    comment: "Git broker trust zone account (its shell is the relay)"
     system: true
     create_home: true
     home: "{{ git_broker_home }}"
     shell: "{{ git_broker_relay }}"
-  when: git_broker_enabled | default(false)
 
-# 0700, not 0750 like the agent account: the agent zone stays out of the key.
-- name: Restrict the broker home directory
+- name: Create broker directories and sandbox SSH directory
   ansible.builtin.file:
-    path: "{{ git_broker_home }}"
-    owner: "{{ git_broker_user }}"
-    group: "{{ git_broker_user }}"
-    mode: '0700'
+    path: "{{ item.path }}"
     state: directory
-  when: git_broker_enabled | default(false)
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ git_broker_home }}", owner: "{{ git_broker_user }}", group: "{{ git_broker_user }}", mode: '0700' }
+    - { path: "{{ git_broker_home }}/.ssh", owner: "{{ git_broker_user }}", group: "{{ git_broker_user }}", mode: '0700' }
+    - { path: "{{ git_broker_bin_dir }}", owner: root, group: "{{ git_broker_user }}", mode: '0750' }
+    - { path: "{{ git_broker_config_dir }}", owner: root, group: "{{ git_broker_user }}", mode: '0750' }
+    - { path: /run/sshd, owner: root, group: root, mode: '0755' }
+    - { path: "{{ git_broker_sandbox_ssh_dir | dirname }}", owner: "{{ git_broker_sandbox_user }}", group: "{{ git_broker_sandbox_user }}", mode: '0700' }
+    - { path: "{{ git_broker_sandbox_ssh_dir }}", owner: "{{ git_broker_sandbox_user }}", group: "{{ git_broker_sandbox_user }}", mode: '0700' }
 
-- name: Create the broker binary directory
+- name: Remove legacy sudoers helper if upgrading an existing VM
   ansible.builtin.file:
-    path: "{{ git_broker_bin_dir }}"
-    state: directory
-    owner: root
-    group: "{{ git_broker_user }}"
-    mode: '0750'
-  when: git_broker_enabled | default(false)
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/sudoers.d/sre-relay-key
+    - /usr/local/sbin/sre-relay-key
+    - "{{ git_broker_config_dir }}/sessions"
+    - "{{ git_broker_config_dir }}/forges"
+    - /etc/sre/forges.detail
+    - /etc/sre/relay_known_hosts
 
-- name: Deploy the relay
+- name: Deploy relay script, sshd config, and systemd unit
   ansible.builtin.template:
-    src: relay.j2
-    dest: "{{ git_broker_relay }}"
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
     owner: root
     group: root
-    mode: '0755'
-  when: git_broker_enabled | default(false)
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: relay.j2, dest: "{{ git_broker_relay }}", mode: '0755' }
+    - { src: sshd.conf.j2, dest: "{{ git_broker_sshd_conf }}", mode: '0644' }
+    - { src: git-broker-ssh.service.j2, dest: "/etc/systemd/system/{{ git_broker_service_name }}.service", mode: '0644' }
   notify: Restart git broker
 
-- name: Create the broker configuration directory
-  ansible.builtin.file:
-    path: "{{ git_broker_config_dir }}"
-    state: directory
-    owner: root
-    group: "{{ git_broker_user }}"
-    mode: '0750'
-  when: git_broker_enabled | default(false)
-
-- name: Deploy the SSH front configuration
-  ansible.builtin.template:
-    src: sshd.conf.j2
-    dest: "{{ git_broker_sshd_conf }}"
-    owner: root
-    group: root
-    mode: '0644'
-  when: git_broker_enabled | default(false)
-  notify: Restart git broker
-
-- name: Generate the broker host key
+- name: Generate ECDSA P-384 broker host key
   ansible.builtin.command:
-    cmd: "ssh-keygen -q -t ed25519 -N '' -C {{ git_broker_service_name }} -f {{ git_broker_host_key }}"
+    cmd: "ssh-keygen -q -t ecdsa -b 384 -N '' -C {{ git_broker_service_name }} -f {{ git_broker_host_key }}"
     creates: "{{ git_broker_host_key }}"
-  when: git_broker_enabled | default(false)
   notify: Restart git broker
 
-- name: Create the broker SSH directory
-  ansible.builtin.file:
-    path: "{{ git_broker_home }}/.ssh"
-    state: directory
-    owner: "{{ git_broker_user }}"
-    group: "{{ git_broker_user }}"
-    mode: '0700'
-  when: git_broker_enabled | default(false)
-
-# ssh refuses a key any other identity can read, so this one belongs to the user that reads it.
-- name: Deploy the deployment key
+- name: Deploy each forge's account SSH key
   ansible.builtin.copy:
-    src: "{{ git_broker_ssh_key_src }}"
-    dest: "{{ git_broker_ssh_key }}"
+    src: "{{ item.key_src }}"
+    dest: "{{ git_broker_home }}/.ssh/forge-{{ item.name }}"
     owner: "{{ git_broker_user }}"
     group: "{{ git_broker_user }}"
     mode: '0600'
-  when: git_broker_enabled | default(false)
+  loop: "{{ git_broker_forges }}"
+  loop_control:
+    label: "{{ item.name }}"
   notify: Restart git broker
   no_log: true
 
-- name: Pin the forge host key
+- name: Pin each forge's host key
   ansible.builtin.copy:
-    content: "{{ git_broker_forge_host_key }}\n"
+    content: "{% for forge in git_broker_forges %}{{ forge.host_key }}\n{% endfor %}"
     dest: "{{ git_broker_known_hosts }}"
     owner: root
     group: root
     mode: '0644'
-  when: git_broker_enabled | default(false)
   notify: Restart git broker
 
-# sshd's privilege separation directory: shared with the distribution's sshd, so it survives teardown.
-- name: Create the SSH privilege separation directory
-  ansible.builtin.file:
-    path: /run/sshd
-    owner: root
-    group: root
-    mode: '0755'
-    state: directory
-  when: git_broker_enabled | default(false)
+# Build normalized repo list with collision-free slugs for per-repo session keys.
+- name: Normalize declared SRE Git repositories
+  ansible.builtin.set_fact:
+    git_broker_normalized_repos: >-
+      {%- set out = [] -%}
+      {%- for r in sre_sandbox_git_repos | default([]) -%}
+        {%- set clean = r.repo | regex_replace('\.git$', '') -%}
+        {%- set raw = (r.forge ~ '-' ~ clean) | lower | regex_replace('[^a-z0-9]+', '-') | regex_replace('^-+|-+$', '') -%}
+        {%- set slug = (raw[:27] ~ '-' ~ ((r.forge ~ ':' ~ clean) | hash('sha256'))[:8]) if (raw | length > 36) else raw -%}
+        {%- set alias = r.alias | default('git-broker' if loop.first else ('git-broker-' ~ slug)) -%}
+        {%- set _ = out.append({'forge': r.forge, 'repo': clean, 'slug': slug, 'alias': alias}) -%}
+      {%- endfor -%}
+      {{ out }}
 
-- name: Deploy the broker systemd unit
-  ansible.builtin.template:
-    src: git-broker-ssh.service.j2
-    dest: "/etc/systemd/system/{{ git_broker_service_name }}.service"
-    owner: root
-    group: root
-    mode: '0644'
-  when: git_broker_enabled | default(false)
-  notify: Restart git broker
+- name: Assert normalized SRE Git repositories have unique slugs and SSH aliases
+  ansible.builtin.assert:
+    that:
+      - (git_broker_normalized_repos | map(attribute='slug') | unique | list | length) == (git_broker_normalized_repos | length)
+      - (git_broker_normalized_repos | map(attribute='alias') | unique | list | length) == (git_broker_normalized_repos | length)
+    fail_msg: "Duplicate slug or SSH alias detected in sre_sandbox_git_repos: {{ git_broker_normalized_repos }}."
 
-- name: Create the agent zone SSH directory
-  ansible.builtin.file:
-    path: "{{ git_broker_agent_ssh_dir }}"
-    state: directory
-    owner: "{{ git_broker_agent_name }}"
-    group: "{{ git_broker_agent_name }}"
-    mode: '0700'
-  when: git_broker_enabled | default(false)
-
-# A placeholder: the broker re-originates the session, this key grants nothing but the relay.
-- name: Generate the agent zone placeholder key
+- name: Generate per-repo ECDSA P-384 session keys for the microVM
   ansible.builtin.command:
-    cmd: "ssh-keygen -q -t ed25519 -N '' -C git-broker-placeholder -f {{ git_broker_agent_key }}"
-    creates: "{{ git_broker_agent_key }}"
-  when: git_broker_enabled | default(false)
+    argv:
+      - ssh-keygen
+      - -q
+      - -t
+      - ecdsa
+      - -b
+      - "384"
+      - -N
+      - ""
+      - -C
+      - "sre-sandbox:{{ item.slug }}"
+      - -f
+      - "{{ git_broker_sandbox_ssh_dir }}/id_{{ item.slug }}"
+    creates: "{{ git_broker_sandbox_ssh_dir }}/id_{{ item.slug }}"
+  loop: "{{ git_broker_normalized_repos }}"
+  loop_control:
+    label: "{{ item.slug }}"
 
-- name: Hand the placeholder key to the agent user
+- name: Set permissions on per-repo session keys
   ansible.builtin.file:
-    path: "{{ item }}"
-    owner: "{{ git_broker_agent_name }}"
-    group: "{{ git_broker_agent_name }}"
-    mode: '0600'
-  loop:
-    - "{{ git_broker_agent_key }}"
-    - "{{ git_broker_agent_key }}.pub"
-  when: git_broker_enabled | default(false)
+    path: "{{ git_broker_sandbox_ssh_dir }}/{{ item.0 }}"
+    owner: "{{ git_broker_sandbox_user }}"
+    group: "{{ git_broker_sandbox_user }}"
+    mode: "{{ item.1 }}"
+  loop: >-
+    {{ (git_broker_normalized_repos | map(attribute='slug') | map('regex_replace', '^', 'id_') | product(['0600']) | list)
+       + (git_broker_normalized_repos | map(attribute='slug') | map('regex_replace', '^', 'id_') | map('regex_replace', '$', '.pub') | product(['0644']) | list) }}
 
-- name: Read the placeholder public key
+- name: Read per-repo session public keys
   ansible.builtin.slurp:
-    src: "{{ git_broker_agent_key }}.pub"
-  register: git_broker_placeholder_pub
-  when: git_broker_enabled | default(false)
+    src: "{{ git_broker_sandbox_ssh_dir }}/id_{{ item.slug }}.pub"
+  loop: "{{ git_broker_normalized_repos }}"
+  loop_control:
+    label: "{{ item.slug }}"
+  register: git_broker_session_pubs
 
-- name: Read the broker host public key
+- name: Render forced-command authorized_keys directly from Ansible
+  ansible.builtin.copy:
+    content: |
+      {% for entry in git_broker_session_pubs.results | default([]) %}
+      restrict,command="{{ git_broker_relay }} --forge {{ entry.item.forge }} --repo {{ entry.item.repo }}" {{ entry.content | b64decode | trim }}
+      {% endfor %}
+    dest: "{{ git_broker_authorized_keys }}"
+    owner: root
+    group: "{{ git_broker_user }}"
+    mode: '0640'
+  notify: Restart git broker
+
+- name: Read broker host public key
   ansible.builtin.slurp:
     src: "{{ git_broker_host_key }}.pub"
   register: git_broker_host_pub
-  when: git_broker_enabled | default(false)
 
-- name: Authorise the placeholder key for the relay
+- name: Write microVM SSH known_hosts and config
   ansible.builtin.copy:
-    content: "restrict {{ git_broker_placeholder_pub.content | b64decode | trim }}\n"
-    dest: "{{ git_broker_home }}/.ssh/authorized_keys"
-    owner: "{{ git_broker_user }}"
-    group: "{{ git_broker_user }}"
-    mode: '0600'
-  when: git_broker_enabled | default(false)
-  notify: Restart git broker
-
-# A non-default port makes sshd name the host between brackets.
-- name: Pin the broker host key in the agent zone
-  ansible.builtin.copy:
-    content: >-
-      [127.0.0.1]:{{ git_broker_ssh_port }}
-      {{ git_broker_host_pub.content | b64decode | trim | regex_replace('^(\S+ \S+).*$', '\1') }}
-    dest: "{{ git_broker_agent_known_hosts }}"
-    owner: "{{ git_broker_agent_name }}"
-    group: "{{ git_broker_agent_name }}"
-    mode: '0600'
-  when: git_broker_enabled | default(false)
-
-- name: Point the agent zone at the broker
-  ansible.builtin.blockinfile:
-    path: "{{ git_broker_agent_ssh_dir }}/config"
-    marker: "# {mark} ANSIBLE MANAGED BLOCK git-broker"
-    block: "{{ lookup('ansible.builtin.template', 'agent-ssh-config.j2') }}"
-    create: true
-    owner: "{{ git_broker_agent_name }}"
-    group: "{{ git_broker_agent_name }}"
-    mode: '0600'
-  when: git_broker_enabled | default(false)
-
-# LFS derives its endpoint from the remote: this rewrite keeps the transfer on the loopback.
-- name: Declare the LFS endpoint rewrite in the agent zone
-  ansible.builtin.blockinfile:
-    path: "{{ git_broker_agent_gitconfig }}"
-    marker: "# {mark} ANSIBLE MANAGED BLOCK git-broker"
-    block: "{{ lookup('ansible.builtin.template', 'agent-gitconfig.j2') }}"
-    create: true
-    owner: "{{ git_broker_agent_name }}"
-    group: "{{ git_broker_agent_name }}"
+    content: "{{ item.content }}"
+    dest: "{{ item.dest }}"
+    owner: "{{ git_broker_sandbox_user }}"
+    group: "{{ git_broker_sandbox_user }}"
     mode: '0644'
-  when: git_broker_enabled | default(false)
+  loop:
+    - dest: "{{ git_broker_sandbox_ssh_dir }}/known_hosts"
+      content: "[host.microsandbox.internal]:{{ git_broker_ssh_port }} {{ (git_broker_host_pub.content | b64decode | trim | regex_replace('^(\\S+ \\S+).*$', '\\1')) }}\n"
+    - dest: "{{ git_broker_sandbox_ssh_dir }}/config"
+      content: |
+        {% for r in git_broker_normalized_repos %}
+        Host {{ r.alias }}
+            HostName host.microsandbox.internal
+            Port {{ git_broker_ssh_port }}
+            User {{ git_broker_user }}
+            IdentityFile /root/.ssh/id_{{ r.slug }}
+            IdentitiesOnly yes
+            UserKnownHostsFile /root/.ssh/known_hosts
+            StrictHostKeyChecking yes
 
-- name: Enable the broker service
+        {% endfor %}
+
+- name: Remove stale per-repo session keys no longer declared
+  ansible.builtin.find:
+    paths: "{{ git_broker_sandbox_ssh_dir }}"
+    patterns: "id_*"
+  register: git_broker_existing_keys
+
+- name: Prune undeclared session key files
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ git_broker_existing_keys.files | default([]) }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+  when: >-
+    (item.path | basename | regex_replace('\.pub$', '') | regex_replace('^id_', ''))
+    not in (git_broker_normalized_repos | map(attribute='slug') | list)
+
+- name: Enable and start git-broker service
   ansible.builtin.systemd_service:
     name: "{{ git_broker_service_name }}"
     state: started
     enabled: true
     daemon_reload: true
-  when: git_broker_enabled | default(false)
 
-- name: Flush handlers so the broker is checked as configured
+- name: Flush handlers before verifying git-broker
   ansible.builtin.meta: flush_handlers
-  when: git_broker_enabled | default(false)
 
-- name: Check that the SSH front listens on its loopback port
+- name: Wait for git-broker SSH port
   ansible.builtin.wait_for:
     host: 127.0.0.1
     port: "{{ git_broker_ssh_port }}"
     state: started
     timeout: 60
-    msg: >-
-      Nothing listens on 127.0.0.1:{{ git_broker_ssh_port }}. Read 'journalctl -u
-      {{ git_broker_service_name }}': sshd refuses to start on a configuration it cannot read or
-      a privilege separation directory it cannot reach.
-  when: git_broker_enabled | default(false)
 
-# Run as the agent user: only its own key, alias and pinned host key say anything about the agent's path.
-- name: Check that the agent zone reaches a declared repository
-  ansible.builtin.command:
-    cmd: "timeout 60 git ls-remote ssh://{{ git_broker_agent_ssh_alias }}/{{ git_broker_repo_paths[0] | regex_replace('^/', '') }}"
-  become: true
-  become_user: "{{ git_broker_agent_name }}"
-  environment:
-    HOME: "/home/{{ git_broker_agent_name }}"
-    GIT_TERMINAL_PROMPT: "0"
-  register: git_broker_lsremote
+- name: Verify relay refuses bare sessions and undeclared repos
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set +e
+      {{ git_broker_relay }} -c 'id' >/dev/null 2>&1 && exit 1
+      SSH_ORIGINAL_COMMAND="git-upload-pack '/other/repo.git'" \
+        {{ git_broker_relay }} -c '{{ git_broker_relay }} --forge {{ (git_broker_forges | first).name }} --repo declared/repo.git' \
+        2>&1 | grep -q 'refused' || exit 1
   changed_when: false
-  failed_when: false
-  when: git_broker_enabled | default(false)
-
-- name: Assert that the deployment key was accepted
-  ansible.builtin.assert:
-    that:
-      - git_broker_lsremote.rc | default(1) == 0
-    fail_msg: >-
-      'git ls-remote' failed through the broker. Register the deployment key's public half as a
-      write deploy key on {{ git_broker_forge_ssh_host }}, check that this VM reaches its SSH port,
-      then read 'journalctl -u {{ git_broker_service_name }}' and 'journalctl -t git-broker'.
-  when: git_broker_enabled | default(false)
-
-# The refusal is the property: only the relay's own refusal proves a shell is unreachable, no failure.
-- name: Check that the broker refuses anything but git
-  ansible.builtin.command:
-    cmd: "ssh -o BatchMode=yes {{ git_broker_agent_ssh_alias }} id"
-  become: true
-  become_user: "{{ git_broker_agent_name }}"
-  environment:
-    HOME: "/home/{{ git_broker_agent_name }}"
-  register: git_broker_shell_refusal
-  changed_when: false
-  failed_when: >-
-    git_broker_shell_refusal.rc | default(0) == 0
-    or 'refused' not in (git_broker_shell_refusal.stderr | default(''))
-  when: git_broker_enabled | default(false)
-
-# --- disabled: restore the previous state, service and files included --------------
-
-- name: Stop and disable the broker service
-  ansible.builtin.systemd_service:
-    name: "{{ git_broker_service_name }}"
-    state: stopped
-    enabled: false
-  failed_when: false
-  when: not (git_broker_enabled | default(false))
-
-- name: Remove the broker systemd unit
-  ansible.builtin.file:
-    path: "/etc/systemd/system/{{ git_broker_service_name }}.service"
-    state: absent
-  when: not (git_broker_enabled | default(false))
-
-# blockinfile refuses a path that does not exist, and a teardown runs after the files may be gone.
-- name: Check whether the agent zone configuration files exist
-  ansible.builtin.stat:
-    path: "{{ item }}"
-  register: git_broker_agent_files
-  loop:
-    - "{{ git_broker_agent_ssh_dir }}/config"
-    - "{{ git_broker_agent_gitconfig }}"
-  when: not (git_broker_enabled | default(false))
-
-- name: Remove the agent zone SSH configuration block
-  ansible.builtin.blockinfile:
-    path: "{{ git_broker_agent_ssh_dir }}/config"
-    marker: "# {mark} ANSIBLE MANAGED BLOCK git-broker"
-    state: absent
-  when:
-    - not (git_broker_enabled | default(false))
-    - git_broker_agent_files.results[0].stat.exists | default(false)
-
-- name: Remove the agent zone LFS rewrite block
-  ansible.builtin.blockinfile:
-    path: "{{ git_broker_agent_gitconfig }}"
-    marker: "# {mark} ANSIBLE MANAGED BLOCK git-broker"
-    state: absent
-  when:
-    - not (git_broker_enabled | default(false))
-    - git_broker_agent_files.results[1].stat.exists | default(false)
-
-- name: Remove the agent zone placeholder key and its pinned host key
-  ansible.builtin.file:
-    path: "{{ item }}"
-    state: absent
-  loop:
-    - "{{ git_broker_agent_key }}"
-    - "{{ git_broker_agent_key }}.pub"
-    - "{{ git_broker_agent_known_hosts }}"
-  when: not (git_broker_enabled | default(false))
-
-# The key does not outlive the component that used it.
-- name: Remove the broker home
-  ansible.builtin.file:
-    path: "{{ git_broker_home }}"
-    state: absent
-  when: not (git_broker_enabled | default(false))
-
-- name: Remove the broker relay and its directory
-  ansible.builtin.file:
-    path: "{{ git_broker_root }}"
-    state: absent
-  when: not (git_broker_enabled | default(false))
-
-- name: Remove the broker configuration
-  ansible.builtin.file:
-    path: "{{ git_broker_config_dir }}"
-    state: absent
-  when: not (git_broker_enabled | default(false))
-
-- name: Remove the broker trust zone user
-  ansible.builtin.user:
-    name: "{{ git_broker_user }}"
-    state: absent
-    remove: true
-  when: not (git_broker_enabled | default(false))
-
-- name: Reload the systemd manager configuration
-  ansible.builtin.systemd_service:
-    daemon_reload: true
-  when: not (git_broker_enabled | default(false))

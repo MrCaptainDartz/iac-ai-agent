@@ -5,30 +5,49 @@
     state: present
     update_cache: true
 
-- name: Set UFW default incoming policy to deny
+- name: Set UFW default incoming, outgoing, and routed policies
   community.general.ufw:
-    direction: incoming
-    default: deny
+    direction: "{{ item.dir }}"
+    default: "{{ item.policy }}"
+  loop:
+    - { dir: incoming, policy: deny }
+    - { dir: outgoing, policy: allow }
+    - { dir: routed, policy: deny }
   notify: Reload UFW
 
-- name: Set UFW default outgoing policy to allow
-  community.general.ufw:
-    direction: outgoing
-    default: allow
+# Drop excess SSH packets with xt_recent before UFW's allow rule; --rcheck does not refresh timestamps.
+- name: Configure SSH rate limit in UFW before.rules (IPv4 and IPv6)
+  ansible.builtin.blockinfile:
+    path: "{{ item.path }}"
+    marker: "# {mark} ANSIBLE MANAGED SSH RATE LIMIT"
+    insertbefore: "^COMMIT$"
+    block: |
+      -A {{ item.chain }} -p tcp --dport 22 -m conntrack --ctstate NEW -m recent --name ssh-limit --rcheck --seconds {{ firewall_ssh_limit_seconds }} --hitcount {{ firewall_ssh_limit_hitcount }} -j DROP
+      -A {{ item.chain }} -p tcp --dport 22 -m conntrack --ctstate NEW -m recent --name ssh-limit --set
+  loop:
+    - { path: /etc/ufw/before.rules, chain: ufw-before-input }
+    - { path: /etc/ufw/before6.rules, chain: ufw6-before-input }
   notify: Reload UFW
 
-- name: Set UFW default routed policy to deny
+- name: Allow SSH on port 22 (rate-limited in before.rules/before6.rules)
   community.general.ufw:
-    direction: routed
-    default: deny
-  notify: Reload UFW
-
-- name: Rate limit SSH on port 22
-  community.general.ufw:
-    rule: limit
+    rule: allow
     port: '22'
     proto: tcp
-    comment: 'SSH Rate Limited'
+    comment: 'SSH (rate limited)'
+  notify: Reload UFW
+
+- name: Allow Alertmanager webhook bridge traffic from declared LAN CIDRs only
+  community.general.ufw:
+    rule: allow
+    port: "{{ webhook_bridge_port | default(8090) | string }}"
+    proto: tcp
+    from_ip: "{{ item }}"
+    comment: 'Alertmanager webhook bridge'
+  loop: "{{ webhook_bridge_allow_cidrs | default([]) }}"
+  when:
+    - webhook_bridge_enabled | default(false)
+    - (webhook_bridge_bind_host | default('0.0.0.0')) not in ['127.0.0.1', '::1', 'localhost']
   notify: Reload UFW
 
 - name: Enable UFW firewall with logging

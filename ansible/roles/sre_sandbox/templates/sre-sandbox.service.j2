@@ -1,0 +1,25 @@
+# Persistent SRE Agent microVM system unit (Ansible Managed)
+[Unit]
+Description=Persistent SRE Agent microVM ({{ sre_sandbox_name }})
+After=network-online.target{% if inference_gateway_enabled | default(true) %} {{ inference_gateway_service_name | default('inference-gateway') }}.service{% endif %}{% if k8s_broker_enabled | default(false) %} {{ k8s_broker_service_name | default('k8s-broker') }}.service{% endif %}{% if git_broker_enabled | default(false) %} {{ git_broker_service_name | default('git-broker-ssh') }}.service{% endif %}
+
+Wants=network-online.target
+RequiresMountsFor={{ sre_sandbox_msb_home }}
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User={{ sre_sandbox_user }}
+Group={{ sre_sandbox_user }}
+Environment=HOME=/home/{{ sre_sandbox_user }}
+Environment=MSB_LIBKRUNFW_PATH={{ sre_sandbox_msb_libkrunfw }}
+Environment=MSB_SECRET_STORE=file
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:{{ sre_sandbox_msb_binary | dirname }}
+ExecStart={{ sre_sandbox_helper }} up
+ExecStop={{ sre_sandbox_helper }} stop
+TimeoutStartSec=120
+TimeoutStopSec=30
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

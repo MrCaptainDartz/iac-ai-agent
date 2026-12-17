@@ -1,22 +1,32 @@
 ---
-# tasks file for ollama
 - name: Check if Ollama is already installed
   ansible.builtin.stat:
     path: /usr/local/bin/ollama
   register: ollama_bin
 
-- name: Download Ollama installation script
-  ansible.builtin.get_url:
-    url: https://ollama.com/install.sh
-    dest: /tmp/install_ollama.sh
-    mode: '0755'
+- name: Install Ollama when absent
   when: not ollama_bin.stat.exists
+  block:
+    - name: Create root-owned Ollama installer cache directory
+      ansible.builtin.file:
+        path: /var/cache/ollama
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
 
-- name: Execute Ollama installation script
-  ansible.builtin.command: /tmp/install_ollama.sh
-  when: not ollama_bin.stat.exists
-  changed_when: not ollama_bin.stat.exists
-  register: ollama_install
+    - name: Download Ollama installation script
+      ansible.builtin.get_url:
+        url: https://ollama.com/install.sh
+        dest: /var/cache/ollama/install.sh
+        owner: root
+        group: root
+        mode: '0700'
+        force: true
+
+    - name: Execute Ollama installation script
+      ansible.builtin.command: /var/cache/ollama/install.sh
+      changed_when: true
 
 - name: Create Ollama systemd drop-in override directory
   ansible.builtin.file:
@@ -41,60 +51,18 @@
     state: started
     enabled: true
 
-- name: Flush handlers to ensure Ollama runs with localhost binding before model pull
+- name: Flush handlers before pulling models
   ansible.builtin.meta: flush_handlers
-
-- name: Run Ollama signin to generate OAuth link
-  ansible.builtin.command: ollama signin
-  register: ollama_signin_result
-  changed_when: false
-  when: ollama_signin_required | default(false)
-
-- name: Pause to allow user to complete Ollama OAuth sign-in
-  ansible.builtin.pause:
-    prompt: |
-
-      ===============================================================
-      Action Required: Ollama Authentication
-      ===============================================================
-      Ollama needs you to authenticate to use Cloud models.
-      Please open the following link in your browser to sign in:
-
-      {{ ollama_signin_result.stdout }}
-
-      Once you have successfully signed in on the web, come back here.
-      ===============================================================
-      Press ENTER to continue...
-  when:
-    - ollama_signin_required | default(false)
-    - "'already signed in' not in ollama_signin_result.stdout and 'already signed in' not in ollama_signin_result.stderr"
-
-- name: Verify Ollama sign-in status
-  ansible.builtin.command: ollama signin
-  register: ollama_verify_signin
-  changed_when: false
-  when:
-    - ollama_signin_required | default(false)
-    - "'already signed in' not in ollama_signin_result.stdout and 'already signed in' not in ollama_signin_result.stderr"
-
-- name: Fail if Ollama authentication was not completed
-  ansible.builtin.fail:
-    msg: >
-      Ollama authentication failed!
-      You probably didn't complete the sign-in process via the OAuth link.
-      Please rerun the Playbook and complete the connection step in your web browser.
-  when:
-    - ollama_signin_required | default(false)
-    - "'already signed in' not in ollama_signin_result.stdout and 'already signed in' not in ollama_signin_result.stderr"
-    - "'already signed in' not in ollama_verify_signin.stdout and 'already signed in' not in ollama_verify_signin.stderr"
 
 - name: Pull requested Ollama models
   ansible.builtin.command: "ollama pull {{ item }}"
   loop: "{{ ollama_models | default([]) }}"
   register: ollama_pull_status
   changed_when: false
-  # Note: `changed_when: false` to keep playbook clean, as Ollama will just verify layers if already pulled
 
-- name: Ollama successfully installed!
+- name: Remind operator to sign in once when cloud models are configured
   ansible.builtin.debug:
-    msg: "Ollama is ready on {{ inventory_hostname }}"
+    msg: >-
+      Cloud model(s) configured: run 'ssh {{ ansible_user | default('ubuntu') }}@{{ ansible_host | default(inventory_hostname) }} ollama signin'
+      once if not already signed in.
+  when: (ollama_models | default([]) | select('search', '[:-]cloud$') | list | length) > 0

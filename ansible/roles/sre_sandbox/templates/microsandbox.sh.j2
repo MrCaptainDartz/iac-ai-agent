@@ -1,0 +1,7 @@
+# Microsandbox runtime on PATH (Ansible Managed)
+export MSB_LIBKRUNFW_PATH={{ sre_sandbox_msb_libkrunfw }}
+export MSB_SECRET_STORE=file
+case ":$PATH:" in
+  *:{{ sre_sandbox_msb_binary | dirname }}:*) ;;
+  *) export PATH="$PATH:{{ sre_sandbox_msb_binary | dirname }}" ;;
+esac

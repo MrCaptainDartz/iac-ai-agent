@@ -1,0 +1,86 @@
+---
+# Host-side Alertmanager webhook bridge enforcing CIDR allowlist and mandatory Bearer auth.
+
+- name: Assert webhook bridge account, CIDR allowlist, and bearer token are valid
+  ansible.builtin.assert:
+    that:
+      - webhook_bridge_user is match('^[a-z0-9-]+$')
+      - webhook_bridge_user not in [sandbox_user_name | default('sre'), 'root']
+      - webhook_bridge_allow_cidrs | length > 0
+      - webhook_bridge_token_src | default('') | length > 0
+      - (lookup('ansible.builtin.file', webhook_bridge_token_src, errors='ignore') | default('', true) | trim | length) >= 16
+    fail_msg: >-
+      webhook_bridge requires a dedicated user, webhook_bridge_allow_cidrs, and a non-empty
+      Bearer token file at webhook_bridge_token_src (>= 16 chars).
+
+- name: Create dedicated webhook-bridge system account
+  ansible.builtin.user:
+    name: "{{ webhook_bridge_user }}"
+    comment: "Alertmanager webhook bridge (host-side ingress filter)"
+    system: true
+    create_home: true
+    home: "{{ webhook_bridge_home }}"
+    shell: /usr/sbin/nologin
+    password: "!"
+    state: present
+
+- name: Create webhook-bridge directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ webhook_bridge_user }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ webhook_bridge_home }}", owner: "{{ webhook_bridge_user }}", mode: '0700' }
+    - { path: "{{ webhook_bridge_root }}", owner: root, mode: '0750' }
+    - { path: "{{ webhook_bridge_config_dir }}", owner: root, mode: '0750' }
+
+- name: Deploy webhook-bridge Python service
+  ansible.builtin.copy:
+    src: bridge.py
+    dest: "{{ webhook_bridge_root }}/bridge.py"
+    owner: root
+    group: "{{ webhook_bridge_user }}"
+    mode: '0750'
+  notify: Restart webhook bridge
+
+- name: Deploy mandatory webhook-bridge bearer token
+  ansible.builtin.copy:
+    src: "{{ webhook_bridge_token_src }}"
+    dest: "{{ webhook_bridge_config_dir }}/auth.token"
+    owner: root
+    group: "{{ webhook_bridge_user }}"
+    mode: '0640'
+  notify: Restart webhook bridge
+  no_log: true
+
+- name: Deploy webhook-bridge systemd unit
+  ansible.builtin.template:
+    src: webhook-bridge.service.j2
+    dest: "/etc/systemd/system/{{ webhook_bridge_service_name }}.service"
+    owner: root
+    group: root
+    mode: '0644'
+  notify: Restart webhook bridge
+
+- name: Enable and start webhook-bridge service
+  ansible.builtin.systemd_service:
+    name: "{{ webhook_bridge_service_name }}"
+    state: started
+    enabled: true
+    daemon_reload: true
+
+- name: Flush handlers before probing webhook-bridge
+  ansible.builtin.meta: flush_handlers
+
+- name: Probe webhook-bridge healthz endpoint
+  vars:
+    probe_host: "{{ '127.0.0.1' if (webhook_bridge_bind_host | default('0.0.0.0')) in ['0.0.0.0', '::', ''] else webhook_bridge_bind_host }}"
+  ansible.builtin.uri:
+    url: "http://{{ probe_host }}:{{ webhook_bridge_port }}/healthz"
+    use_proxy: false
+  register: webhook_bridge_health
+  until: webhook_bridge_health.status | default(0) == 200
+  retries: 15
+  delay: 1

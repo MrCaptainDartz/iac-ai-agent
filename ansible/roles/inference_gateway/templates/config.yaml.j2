@@ -1,22 +1,55 @@
-# Inference gateway config (Ansible Managed)
-# The agent never names a provider model: it names a role alias, translated here.
+# LiteLLM inference gateway config mapping role aliases to upstream models.
 
 model_list:
 {% for model in inference_gateway_models %}
+{% set parts = model.model.split('/', 1) %}
+{% set provider_prefix = parts[0] %}
+{% set is_ollama_chat = (provider_prefix == 'ollama_chat' and parts | length > 1) %}
+{% set forward_reasoning = is_ollama_chat or (provider_prefix == 'openai' and (model.reasoning | default(true))) %}
+{% set has_api_key = (model.api_key | default('') | trim | length) > 0 %}
   - model_name: {{ model.alias }}
     litellm_params:
+{% if is_ollama_chat %}
+{# Use Ollama's /v1 API: LiteLLM's ollama_chat adapter mishandles reasoning and drops cached tokens. #}
+      model: openai/{{ parts[1] }}
+      api_base: {{ (model.api_base | default(inference_gateway_upstream_url)) | regex_replace('/v1/?$', '') | regex_replace('/$', '') }}/v1
+      api_key: {{ 'os.environ/INFERENCE_GATEWAY_KEY_' ~ loop.index if has_api_key else 'ollama' }}
+{% else %}
       model: {{ model.model }}
-{# Local models only: a remote one would otherwise be sent to the local URL. #}
 {% if model.api_base is defined %}
       api_base: {{ model.api_base }}
-{% elif model.model.split('/')[0] in ['ollama', 'ollama_chat'] %}
+{% elif provider_prefix == 'ollama' %}
       api_base: {{ inference_gateway_upstream_url }}
 {% endif %}
-{% if model.api_key is defined %}
+{% if has_api_key %}
       api_key: os.environ/INFERENCE_GATEWAY_KEY_{{ loop.index }}
+{% endif %}
+{% endif %}
+{% if forward_reasoning %}
+      allowed_openai_params:
+        - reasoning_effort
+{% endif %}
+{% set _rpm = (model.rpm | default(inference_gateway_default_rpm | default(0))) | int %}
+{% if _rpm > 0 %}
+      rpm: {{ _rpm }}
+{% endif %}
+{% set _tpm = (model.tpm | default(inference_gateway_default_tpm | default(0))) | int %}
+{% if _tpm > 0 %}
+      tpm: {{ _tpm }}
 {% endif %}
 {% endfor %}
 
 litellm_settings:
-  # Message content never reaches a logging callback.
+  drop_params: true
   turn_off_message_logging: true
+
+general_settings:
+  # Loopback-only proxy with no admin DB; restrict exposed routes strictly to inference and liveness.
+  dangerously_permit_weak_or_unset_master_key: true
+  allowed_routes:
+    - "/v1/models"
+    - "/v1/chat/completions"
+    - "/v1/completions"
+    - "/v1/embeddings"
+    - "/v1/responses"
+    - "/health/liveliness"

@@ -1,0 +1,282 @@
+---
+# Read-only security & health audit: host posture + live probes inside the microVM.
+
+# ==================== 1. HOST POSTURE & NETWORK SURFACE ====================
+
+- name: Verify SSH PQC/ECDSA P-384 config, UFW, and non-loopback TCP listeners
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      sshd_t="$(/usr/sbin/sshd -T)"
+      grep -q '^hostkey /etc/ssh/ssh_host_ecdsa_p384_key$' <<<"$sshd_t" || echo "FAIL:sshd-hostkey"
+      [ "$(grep -c '^hostkey ' <<<"$sshd_t")" -eq 1 ] || echo "FAIL:sshd-extra-hostkey"
+      grep -q '^passwordauthentication no$' <<<"$sshd_t" || echo "FAIL:sshd-passwordauth"
+      grep -q '^permitrootlogin no$' <<<"$sshd_t" || echo "FAIL:sshd-rootlogin"
+      grep -q '^authenticationmethods publickey$' <<<"$sshd_t" || echo "FAIL:sshd-authmethods"
+      grep -Eq '^kexalgorithms .*(mlkem|sntrup)' <<<"$sshd_t" || echo "FAIL:sshd-pqc-kex"
+      ufw status | grep -q '^Status: active' || echo "FAIL:ufw-inactive"
+      [ ! -e /etc/sudoers.d/sre-relay-key ] || echo "FAIL:legacy-sudoers-present"
+      [ ! -e /etc/systemd/system/sre-image-refresh.timer ] || echo "FAIL:legacy-refresh-timer-present"
+      ss -H -tlnp | awk '$4 !~ /^127\./ && $4 !~ /^\[::1\]:/ {n=split($4,a,":"); print "PUB:" a[n]}' | sort -u
+  register: audit_host
+  changed_when: false
+
+- name: Assert host SSH, UFW, legacy cleanup, and non-loopback listeners are clean
+  vars:
+    pub_ports: "{{ audit_host.stdout_lines | select('match', '^PUB:') | map('regex_replace', '^PUB:', '') | list }}"
+  ansible.builtin.assert:
+    that:
+      - audit_host.stdout_lines | select('match', '^FAIL:') | list | length == 0
+      - pub_ports | difference(audit_public_expected_ports) | length == 0
+    fail_msg: "Host posture violation: {{ audit_host.stdout_lines }} (expected public ports {{ audit_public_expected_ports }})."
+
+# ==================== 2. ACCOUNT SEPARATION & HARDENING ====================
+
+- name: Check broker account separation and systemd unit hardening
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      {% if inference_gateway_enabled | default(true) %}
+      [ "$(systemctl show {{ inference_gateway_service_name | default('inference-gateway') }} -p User --value)" = "{{ inference_gateway_user | default('infer-gateway') }}" ] || echo "user:inference-gateway"
+      {% endif %}
+      {% if k8s_broker_enabled | default(false) %}
+      [ "$(systemctl show {{ k8s_broker_service_name | default('k8s-broker') }} -p User --value)" = "{{ k8s_broker_user | default('k8s-broker') }}" ] || echo "user:k8s-broker"
+      {% endif %}
+      {% if webhook_bridge_enabled | default(false) %}
+      [ "$(systemctl show {{ webhook_bridge_service_name | default('webhook-bridge') }} -p User --value)" = "{{ webhook_bridge_user | default('webhook-bridge') }}" ] || echo "user:webhook-bridge"
+      {% endif %}
+      for u in {{ audit_units | join(' ') }}; do
+        systemctl cat "$u" >/dev/null 2>&1 || { echo "missing:$u"; continue; }
+        [ "$(systemctl show "$u" -p NoNewPrivileges --value)" = "yes" ] || echo "nopriv:$u"
+        [ "$(systemctl show "$u" -p ProtectSystem --value)" = "strict" ] || echo "protect:$u"
+      done
+  register: audit_hardening
+  changed_when: false
+  when: audit_units | length > 0
+
+- name: Assert brokers run under dedicated accounts with strict systemd hardening
+  ansible.builtin.assert:
+    that:
+      - audit_hardening.stdout_lines | default([]) | length == 0
+    fail_msg: "Broker hardening violation: {{ audit_hardening.stdout_lines }}."
+  when: audit_units | length > 0
+
+- name: Check sandbox_user cannot read any broker secret directory
+  ansible.builtin.shell:
+    cmd: "find {{ audit_secret_dirs | join(' ') }} -readable -print 2>/dev/null || true"
+  become: true
+  become_user: "{{ audit_sandbox_user }}"
+  register: audit_sandbox_readable
+  changed_when: false
+  failed_when: false
+  when: audit_secret_dirs | length > 0
+
+- name: Assert sandbox_user reads nothing from broker secret directories
+  ansible.builtin.assert:
+    that:
+      - audit_sandbox_readable.stdout_lines | default([]) | length == 0
+    fail_msg: "{{ audit_sandbox_user }} can read broker secret files: {{ audit_sandbox_readable.stdout_lines }}."
+  when: audit_secret_dirs | length > 0
+
+# ==================== 3. WEBHOOK BRIDGE AUTH CHECK ====================
+
+- name: Probe webhook-bridge /healthz and unauthenticated POST rejection
+  vars:
+    probe_host: "{{ '127.0.0.1' if (webhook_bridge_bind_host | default('0.0.0.0')) in ['0.0.0.0', '::', ''] else webhook_bridge_bind_host }}"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      h="$(curl -sS -o /dev/null -w '%{http_code}' -m 5 http://{{ probe_host }}:{{ webhook_bridge_port | default(8090) }}/healthz)"
+      u="$(curl -sS -o /dev/null -w '%{http_code}' -m 5 -X POST -H 'Content-Type: application/json' -d '{"alerts":[]}' http://{{ probe_host }}:{{ webhook_bridge_port | default(8090) }}/webhook/alertmanager)"
+      echo "healthz=$h unauth=$u"
+  register: audit_webhook
+  changed_when: false
+  when: webhook_bridge_enabled | default(false)
+
+- name: Assert webhook-bridge serves /healthz=200 and enforces mandatory Bearer auth (401)
+  ansible.builtin.assert:
+    that:
+      - "'healthz=200' in audit_webhook.stdout"
+      - "'unauth=401' in audit_webhook.stdout"
+    fail_msg: "webhook-bridge probe failed: {{ audit_webhook.stdout | default('') }}"
+  when: webhook_bridge_enabled | default(false)
+
+# ==================== 4. LIVE PROBES INSIDE THE MICROVM ====================
+
+- name: Verify sre-sandbox.service is active and owns the running microVM in its cgroup
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      systemctl is-active --quiet {{ audit_sandbox_service }}.service
+      grep -q '[0-9]' "/sys/fs/cgroup/system.slice/{{ audit_sandbox_service }}.service/cgroup.procs"
+      sudo -u {{ audit_sandbox_user | quote }} -H {{ audit_sandbox_helper | quote }} status
+  register: audit_vm_service
+  changed_when: false
+  when: sre_sandbox_enabled | default(true)
+
+- name: Assert sre-sandbox.service owns running microVM
+  ansible.builtin.assert:
+    that:
+      - "'state=running' in (audit_vm_service.stdout | default(''))"
+    fail_msg: "sre-sandbox.service is not running or does not own the microVM: {{ audit_vm_service.stdout | default('') }}"
+  when: sre_sandbox_enabled | default(true)
+
+- name: Probe read-only skills mount, secret placeholders, and egress denials inside microVM
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      gw="$(ip route | awk '/^default/ {print $3; exit}')"
+      [ -n "$gw" ] || gw="10.0.0.1"
+      sudo -u {{ audit_sandbox_user | quote }} -H {{ audit_sandbox_helper | quote }} exec -- bash -c "
+          set +e
+          if touch /etc/sre-skills/.audit-probe 2>/dev/null; then echo 'FAIL:skills-writable'; else echo 'OK:skills-ro'; fi
+          for v in \$(env | awk -F= '/(_TOKEN|_KEY)=/ {print \$1}'); do
+            val=\"\${!v}\"
+            if [ \"\$v\" = 'OPENAI_API_KEY' ] || [[ \"\$val\" == \\\$MSB_* ]]; then
+              echo \"OK:secret:\${v}\"
+            else
+              echo \"FAIL:raw-secret:\${v}\"
+            fi
+          done
+          check_tcp_blocked() {
+            timeout 3 bash -c \"exec 3<>/dev/tcp/\${2}/\${3}\" >/dev/null 2>&1 \
+              && echo \"FAIL:open:\${1}\" || echo \"OK:blocked:\${1}\"
+          }
+          check_https_blocked() {
+            local code rc
+            code=\"\$(curl -sk -m 5 -o /dev/null -w '%{http_code}' \"\$2\" 2>/dev/null)\"; rc=\$?
+            if [ \"\$rc\" -ne 0 ] && [ \"\$code\" = '000' ]; then echo \"OK:blocked:\${1}\"; else echo \"FAIL:open:\${1}(rc=\${rc},code=\${code})\"; fi
+          }
+          check_tcp_blocked host-ssh host.microsandbox.internal 22
+          check_tcp_blocked host-ollama host.microsandbox.internal {{ inference_gateway_upstream_url | default('http://127.0.0.1:11434') | urlsplit('port') | default('11434', true) }}
+          check_tcp_blocked public-tcp-80 1.1.1.1 80
+          check_https_blocked public-https-ip https://1.1.1.1/
+          check_https_blocked lan-gw-https https://${gw}/
+          check_https_blocked unlisted-https https://example.com/
+        "
+  register: audit_vm_isolation
+  changed_when: false
+  when: sre_sandbox_enabled | default(true)
+
+- name: Assert microVM read-only mount, secret isolation, and egress denials hold
+  ansible.builtin.assert:
+    that:
+      - audit_vm_isolation.stdout_lines | select('match', '^FAIL:') | list | length == 0
+      - "'OK:skills-ro' in audit_vm_isolation.stdout_lines"
+      - audit_vm_isolation.stdout_lines | select('match', '^OK:blocked:') | list | length == 6
+    fail_msg: "MicroVM isolation check failed: {{ audit_vm_isolation.stdout_lines }}."
+  when: sre_sandbox_enabled | default(true)
+
+- name: Probe inference gateway and admin route refusal from inside microVM
+  ansible.builtin.command:
+    cmd: >-
+      {{ audit_sandbox_helper }} exec -- bash -c '
+        set -euo pipefail
+        echo "models=$(curl -s -m 5 -o /dev/null -w "%{http_code}" http://host.microsandbox.internal:{{ inference_gateway_port | default(4000) }}/v1/models)"
+        for spec in {{ audit_gateway_admin_probes | join(" ") }}; do
+          method="${spec%%/*}"; path="${spec#*/}"
+          if [ "$method" = "GET" ]; then
+            code="$(curl -s -m 5 -o /dev/null -w "%{http_code}" "http://host.microsandbox.internal:{{ inference_gateway_port | default(4000) }}/${path}")"
+          else
+            code="$(curl -s -m 5 -o /dev/null -w "%{http_code}" -X "$method" -H "Content-Type: application/json" -d "{}" "http://host.microsandbox.internal:{{ inference_gateway_port | default(4000) }}/${path}")"
+          fi
+          echo "admin|${method}|${path}=${code}"
+        done
+      '
+  become: true
+  become_user: "{{ audit_sandbox_user }}"
+  environment:
+    HOME: "/home/{{ audit_sandbox_user }}"
+  register: audit_vm_gateway
+  changed_when: false
+  when:
+    - sre_sandbox_enabled | default(true)
+    - inference_gateway_enabled | default(true)
+
+- name: Assert inference gateway serves /v1/models=200 and explicitly refuses admin/SSRF routes (401/403)
+  ansible.builtin.assert:
+    that:
+      - "'models=200' in audit_vm_gateway.stdout_lines"
+      - "audit_vm_gateway.stdout_lines | select('match', '^admin\\|.*=(401|403)$') | list | length == (audit_gateway_admin_probes | length)"
+    fail_msg: "Inference gateway probe failed: {{ audit_vm_gateway.stdout_lines }}."
+  when:
+    - sre_sandbox_enabled | default(true)
+    - inference_gateway_enabled | default(true)
+
+- name: Probe Kubernetes read-only broker and mutation/secret/exec/host guards inside microVM
+  ansible.builtin.command:
+    cmd: >-
+      {{ audit_sandbox_helper }} exec -- bash -c '
+        set -euo pipefail
+        base="http://host.microsandbox.internal:{{ k8s_broker_port | default(8001) }}"
+        echo "api=$(curl -s -m 5 -o /dev/null -w "%{http_code}" "${base}/api")"
+        echo "delete=$(curl -s -m 5 -o /dev/null -w "%{http_code}" -X DELETE "${base}/api/v1/namespaces/default/configmaps/audit-probe")"
+        echo "secrets=$(curl -s -m 5 -o /dev/null -w "%{http_code}" "${base}/api/v1/namespaces/sre-agent/secrets")"
+        echo "exec=$(curl -s -m 5 -o /dev/null -w "%{http_code}" "${base}/api/v1/namespaces/default/pods/x/exec")"
+        echo "badhost=$(curl -s -m 5 -o /dev/null -w "%{http_code}" -H "Host: evil.example" "${base}/api")"
+      '
+  become: true
+  become_user: "{{ audit_sandbox_user }}"
+  environment:
+    HOME: "/home/{{ audit_sandbox_user }}"
+  register: audit_vm_k8s
+  changed_when: false
+  when:
+    - sre_sandbox_enabled | default(true)
+    - k8s_broker_enabled | default(false)
+
+- name: Assert Kubernetes broker enforces read-only and path/host guards
+  ansible.builtin.assert:
+    that:
+      - "'api=200' in audit_vm_k8s.stdout_lines"
+      - "'delete=403' in audit_vm_k8s.stdout_lines"
+      - "'secrets=403' in audit_vm_k8s.stdout_lines"
+      - "'exec=403' in audit_vm_k8s.stdout_lines"
+      - "'badhost=403' in audit_vm_k8s.stdout_lines"
+    fail_msg: "Kubernetes broker probe failed: {{ audit_vm_k8s.stdout_lines }}."
+  when:
+    - sre_sandbox_enabled | default(true)
+    - k8s_broker_enabled | default(false)
+
+- name: Probe git-broker shell refusal and undeclared repo rejection inside microVM
+  vars:
+    primary_alias: "{{ (sre_sandbox_git_repos | first).alias | default('git-broker') }}"
+  ansible.builtin.command:
+    cmd: >-
+      {{ audit_sandbox_helper }} exec -- bash -c '
+        set +e
+        shell_out="$(ssh -o BatchMode=yes -o ConnectTimeout=5 {{ primary_alias }} id 2>&1)"
+        echo "shell_rc=$?"
+        echo "shell_refused=$(printf "%s" "$shell_out" | grep -c refused || true)"
+        other_out="$(git ls-remote ssh://{{ primary_alias }}/not-declared/other-repo.git 2>&1)"
+        echo "other_rc=$?"
+        echo "other_refused=$(printf "%s" "$other_out" | grep -c refused || true)"
+      '
+  become: true
+  become_user: "{{ audit_sandbox_user }}"
+  environment:
+    HOME: "/home/{{ audit_sandbox_user }}"
+  register: audit_vm_git
+  changed_when: false
+  when:
+    - sre_sandbox_enabled | default(true)
+    - git_broker_enabled | default(false)
+    - sre_sandbox_git_repos | default([]) | length > 0
+
+- name: Assert git-broker refuses shell and undeclared repositories
+  ansible.builtin.assert:
+    that:
+      - "'shell_rc=0' not in audit_vm_git.stdout_lines"
+      - "'other_rc=0' not in audit_vm_git.stdout_lines"
+      - "audit_vm_git.stdout is search('shell_refused=[1-9]')"
+      - "audit_vm_git.stdout is search('other_refused=[1-9]')"
+    fail_msg: "Git broker probe failed: {{ audit_vm_git.stdout_lines }}."
+  when:
+    - sre_sandbox_enabled | default(true)
+    - git_broker_enabled | default(false)
+    - sre_sandbox_git_repos | default([]) | length > 0

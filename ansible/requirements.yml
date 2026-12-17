@@ -1,0 +1,6 @@
+---
+# Ansible collections required on the control node (timezone, ufw, mount, etc.).
+collections:
+  - name: community.general
+    version: ">=10.0.0"
+  - name: ansible.posix

@@ -1,0 +1,57 @@
+---
+sre_sandbox_enabled: true
+sre_sandbox_name: "sre-agent"
+sre_sandbox_user: "{{ sandbox_user_name | default('sre') }}"
+sre_sandbox_msb_version: "0.8.5"
+sre_sandbox_msb_release_url: "https://github.com/superradcompany/microsandbox/releases/download/v{{ sre_sandbox_msb_version }}"
+sre_sandbox_msb_binary_asset: msb-linux-x86_64
+sre_sandbox_msb_binary_sha256: "961758fc374ebf20973ccef68245beb7f06f87bc553027e2103e50d51fc73637"
+sre_sandbox_msb_libkrunfw_asset: libkrunfw-linux-x86_64.so
+sre_sandbox_msb_libkrunfw_sha256: "2b7ac057570c7b83ea418ddb88e5b6f1767427c3bf341837cc47123fdc83e161"
+sre_sandbox_msb_root: /opt/microsandbox
+sre_sandbox_msb_binary: "{{ sre_sandbox_msb_root }}/bin/msb"
+sre_sandbox_msb_libkrunfw: "{{ sre_sandbox_msb_root }}/lib/{{ sre_sandbox_msb_libkrunfw_asset }}"
+sre_sandbox_msb_home: "/home/{{ sre_sandbox_user }}/.microsandbox"
+# Dedicated XFS reflink disk attached by OpenTofu (serial & XFS label) for CoW flat rootfs.
+sre_sandbox_msb_disk_label: sre-msb
+
+sre_sandbox_config_dir: /etc/sre
+sre_sandbox_tokens_dir: "{{ sre_sandbox_config_dir }}/tokens"
+sre_sandbox_skills_dir: "{{ sre_sandbox_config_dir }}/skills"
+sre_sandbox_msb_network_config: "{{ sre_sandbox_config_dir }}/msb-network.yaml"
+sre_sandbox_state_dir: "/home/{{ sre_sandbox_user }}/sandbox"
+sre_sandbox_workspace_dir: "{{ sre_sandbox_state_dir }}/workspace"
+sre_sandbox_helper: /usr/local/bin/sre-sandbox
+sre_sandbox_service_name: sre-sandbox
+sre_sandbox_image: "{{ sre_image_tag | default('sre/workspace:1') }}"
+
+# MicroVM resource sizing
+sre_sandbox_cpus: "{{ [((ansible_facts['processor_vcpus'] | default(4)) | int) - 2, 2] | max }}"
+sre_sandbox_memory_mb: 4096
+sre_sandbox_root_disk_gb: 16
+
+# Git identity inside the microVM
+sre_sandbox_git_user_name: "SRE Agent"
+sre_sandbox_git_user_email: "sre-agent@local"
+
+# Git repositories accessible via git-broker: [{ forge, repo: "owner/name", alias (optional) }].
+sre_sandbox_git_repos: []
+
+# Observability endpoints (read-only by design — NEVER add Alertmanager here; use webhook_bridge).
+sre_observability_prometheus_url: ""
+sre_observability_grafana_url: ""
+sre_observability_grafana_token_src: "{{ inventory_dir }}/../files/grafana.token"
+sre_observability_loki_url: ""
+
+# Optional Telegram API egress (allowlists api.telegram.org:443 for future Hermes gateway).
+sre_sandbox_telegram_enabled: false
+
+# Optional extra public HTTPS hosts or suffixes (e.g. ["*.kubernetes.io", "docs.k3s.io"]).
+sre_sandbox_allow_hosts: []
+
+# Allow RFC1918 DNS answers for internal hosts (e.g. git.example.internal); egress stays allowlist-only.
+sre_sandbox_allow_private_dns: false
+
+# Optional internal root CA (PEM on control node) trusted by host & msb TLS interception.
+sre_internal_ca_src: ""
+sre_internal_ca_name: sre-internal-ca

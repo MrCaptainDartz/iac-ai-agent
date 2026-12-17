@@ -1,0 +1,66 @@
+---
+# Build the pinned SRE workspace OCI image via buildah and load it into microsandbox.
+
+- name: Install buildah for OCI image building
+  ansible.builtin.apt:
+    name: buildah
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Remove legacy nightly image refresh timer if upgrading an existing VM
+  ansible.builtin.systemd_service:
+    name: sre-image-refresh.timer
+    enabled: false
+    state: stopped
+  failed_when: false
+
+- name: Remove legacy nightly image refresh unit files and manifest leftovers
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/sre-image-refresh.timer
+    - /etc/systemd/system/sre-image-refresh.service
+    - "{{ sre_image_state_dir }}/manifest.json"
+    - "{{ sre_image_state_dir }}/resolved.json"
+  register: sre_image_legacy_cleanup
+
+- name: Reload systemd after removing legacy refresh units
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: sre_image_legacy_cleanup.changed | default(false)
+
+- name: Create the image state directory
+  ansible.builtin.file:
+    path: "{{ sre_image_state_dir }}/src"
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Copy the SRE workspace image recipe
+  ansible.builtin.copy:
+    src: "{{ sre_image_src }}/"
+    dest: "{{ sre_image_state_dir }}/src/"
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: Deploy the image build script
+  ansible.builtin.copy:
+    src: image-build.sh
+    dest: "{{ sre_image_builder }}"
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Build and load the SRE workspace OCI image when inputs change
+  ansible.builtin.command:
+    cmd: >-
+      {{ sre_image_builder }} {{ sre_image_mode }}
+      {{ sre_image_tag }} {{ sre_image_state_dir }}/src {{ sre_image_state_dir }}
+  environment:
+    SANDBOX_USER: "{{ sre_image_sandbox_user }}"
+  register: sre_image_build
+  changed_when: "'building ' in sre_image_build.stderr | default('')"
