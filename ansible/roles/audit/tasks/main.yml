@@ -16,6 +16,12 @@
       grep -q '^authenticationmethods publickey$' <<<"$sshd_t" || echo "FAIL:sshd-authmethods"
       grep -Eq '^kexalgorithms .*(mlkem|sntrup)' <<<"$sshd_t" || echo "FAIL:sshd-pqc-kex"
       ufw status | grep -q '^Status: active' || echo "FAIL:ufw-inactive"
+      {% if sre_sandbox_enabled | default(true) %}
+      [ -f /etc/tmpfiles.d/sre-thp.conf ] || echo "FAIL:thp-conf-missing"
+      grep -q '\[always\]' /sys/kernel/mm/transparent_hugepage/enabled || echo "FAIL:thp-enabled"
+      grep -q '\[defer\]' /sys/kernel/mm/transparent_hugepage/defrag || echo "FAIL:thp-defrag"
+      grep -qx '60' /proc/sys/vm/compaction_proactiveness || echo "FAIL:thp-compaction"
+      {% endif %}
       ss -H -tlnp | awk '$4 !~ /^127\./ && $4 !~ /^\[::1\]:/ {n=split($4,a,":"); print "PUB:" a[n]}' | sort -u
   register: audit_host
   changed_when: false
@@ -146,7 +152,7 @@
             fi
           done
           check_tcp_blocked() {
-            timeout 3 bash -c \"exec 3<>/dev/tcp/\${2}/\${3}\" >/dev/null 2>&1 \
+            timeout 1 bash -c \"exec 3<>/dev/tcp/\${2}/\${3}\" >/dev/null 2>&1 \
               && echo \"FAIL:open:\${1}\" || echo \"OK:blocked:\${1}\"
           }
           check_https_blocked() {

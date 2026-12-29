@@ -9,7 +9,7 @@ inference_gateway_models: []
 inference_gateway_default_rpm: 120
 inference_gateway_default_tpm: 2000000
 inference_gateway_debug_logging: false
-inference_gateway_version: "1.113.5"
+inference_gateway_version: "1.115.1"
 inference_gateway_python: "3.12"
 inference_gateway_config_dir: /etc/inference-gateway
 inference_gateway_root: /opt/inference-gateway

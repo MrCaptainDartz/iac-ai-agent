@@ -1,11 +1,33 @@
 ---
-- name: Check if Ollama is already installed
+- name: Check if Ollama binary exists
   ansible.builtin.stat:
     path: /usr/local/bin/ollama
   register: ollama_bin
 
-- name: Install Ollama when absent
-  when: not ollama_bin.stat.exists
+- name: Check installed Ollama version
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: "/usr/local/bin/ollama --version 2>&1 | grep -oE '[0-9]+\\.[0-9]+\\.[0-9]+([-.][0-9A-Za-z.]+)?' | head -n1 || true"
+  register: ollama_installed_version
+  changed_when: false
+  when: ollama_bin.stat.exists
+
+- name: Check latest Ollama release tag
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: >-
+      curl -fsSLI --max-time 15 -o /dev/null -w '%{url_effective}' https://github.com/ollama/ollama/releases/latest
+      | sed -n 's|.*/tag/v\?||p'
+  register: ollama_latest_version
+  changed_when: false
+  failed_when: false
+
+- name: Install or upgrade Ollama to the latest release
+  when: >-
+    (not ollama_bin.stat.exists)
+    or ((ollama_installed_version.stdout | default('') | trim != '')
+        and (ollama_latest_version.stdout | default('') | trim != '')
+        and (ollama_installed_version.stdout | trim != ollama_latest_version.stdout | trim))
   block:
     - name: Create root-owned Ollama installer cache directory
       ansible.builtin.file:
@@ -26,7 +48,9 @@
 
     - name: Execute Ollama installation script
       ansible.builtin.command: /var/cache/ollama/install.sh
+      environment: "{{ {'OLLAMA_VERSION': (ollama_latest_version.stdout | trim)} if ((ollama_latest_version.stdout | trim) | length > 0) else {} }}"
       changed_when: true
+      notify: Restart Ollama service
 
 - name: Create Ollama systemd drop-in override directory
   ansible.builtin.file:

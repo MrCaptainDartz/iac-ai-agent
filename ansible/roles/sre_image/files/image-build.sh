@@ -20,7 +20,9 @@ say() { printf 'sre-image-build: %s\n' "$*" >&2; }
 mkdir -p "$STATE"
 exec 9>"$LOCK_FILE"
 flock 9
-trap 'rm -f "$TAR"' EXIT
+excl=""
+cleanup() { rm -f "$TAR"; [ -n "$excl" ] && rm -f "$excl"; }
+trap cleanup EXIT
 
 key="$(cd "$SRC" && sha256sum Dockerfile verify-tools.sh | sha256sum | awk '{print $1}')"
 
@@ -47,8 +49,13 @@ buildah push "$TAG" "oci-archive:${TAR}" >/dev/null
 chmod 0644 "$TAR"
 
 say "loading into microsandbox"
-sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH="$MSB_LIBKRUNFW" "$MSB" image prune --yes >/dev/null 2>&1 || true
 sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH="$MSB_LIBKRUNFW" "$MSB" image load -i "$TAR" -t "$TAG" >&2
+# Prune replaced layers (msb >= 0.8.7) while keeping the active image tag.
+excl="$(mktemp)"
+chmod 0644 "$excl"
+printf '%s\n' "$TAG" > "$excl"
+sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH="$MSB_LIBKRUNFW" "$MSB" image prune --yes --exclude-from "$excl" >/dev/null 2>&1 || true
+rm -f "$excl"; excl=""
 
 inspect_out="$(sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH="$MSB_LIBKRUNFW" "$MSB" image inspect "$TAG" 2>/dev/null || true)"
 digest="$(printf '%s\n' "$inspect_out" | awk '$1 == "Digest:" { d = $2 } END { print d }')"

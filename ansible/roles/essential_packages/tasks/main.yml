@@ -1,4 +1,43 @@
 ---
+- name: Install cloud-guest-utils for online root partition growth
+  ansible.builtin.apt:
+    name: cloud-guest-utils
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+# Grow a direct root partition and filesystem online before apt dist-upgrade (LVM layouts are skipped).
+- name: Grow root partition and filesystem if the underlying disk grew
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      src="$(findmnt -n -o SOURCE / || true)"
+      fstype="$(findmnt -n -o FSTYPE / || true)"
+      [ -b "$src" ] || exit 0
+      read -r pk partnum < <(lsblk -n -o PKNAME,PARTN "$src" 2>/dev/null) || true
+      [ -n "${pk:-}" ] && [ -n "${partnum:-}" ] && [ -b "/dev/$pk" ] || exit 0
+      rc=0
+      out="$(growpart "/dev/$pk" "$partnum" 2>&1)" || rc=$?
+      if [ "$rc" -eq 0 ]; then
+        echo "$out"
+      elif [ "$rc" -eq 1 ] && [[ "$out" == *NOCHANGE:* ]]; then
+        exit 0
+      else
+        echo "$out" >&2
+        exit "$rc"
+      fi
+      case "$fstype" in
+        ext4) resize2fs "$src" 2>&1 ;;
+        xfs)  xfs_growfs / 2>&1 ;;
+        *)    echo "unsupported root filesystem for online grow: $fstype" >&2; exit 1 ;;
+      esac
+  register: root_disk_grow
+  changed_when: >-
+    ('CHANGED:' in (root_disk_grow.stdout | default('')))
+    or ('is now ' in (root_disk_grow.stdout | default('')))
+    or ('data blocks changed' in (root_disk_grow.stdout | default('')))
+
 - name: Update apt cache and upgrade all system packages
   ansible.builtin.apt:
     update_cache: true
@@ -26,6 +65,7 @@
       - ufw
     state: present
     update_cache: true
+    cache_valid_time: 3600
 
 - name: Ensure qemu-guest-agent service is started and enabled
   ansible.builtin.systemd_service:
@@ -38,4 +78,101 @@
     name: "{{ essential_packages_extra }}"
     state: present
     update_cache: true
+    cache_valid_time: 3600
   when: essential_packages_extra is defined and (essential_packages_extra | length > 0)
+
+# Extra internal root CAs (forges, HTTPS LLM proxies) installed with managed prefix so removals are purged.
+- name: Manage extra internal root CAs in host trust store
+  tags: [ca, sandbox, inference]
+  block:
+    - name: Assert system_ca_certs is a list of file paths
+      ansible.builtin.assert:
+        that:
+          - system_ca_certs is iterable and system_ca_certs is not string and system_ca_certs is not mapping
+          - system_ca_certs | select('string') | list | length == (system_ca_certs | length)
+        fail_msg: "system_ca_certs must be a list of file path strings."
+
+    - name: Stat declared system_ca_certs on control node
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: "{{ system_ca_certs | default([]) }}"
+      register: system_ca_stats
+      delegate_to: localhost
+      become: false
+
+    - name: Assert every declared system_ca_certs file exists
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists | default(false)
+        fail_msg: "Declared CA file is missing: {{ item.item }}"
+      loop: "{{ system_ca_stats.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item | basename }}"
+
+    - name: Compute managed destination paths for system_ca_certs
+      ansible.builtin.set_fact:
+        _system_ca_pairs: >-
+          {%- set out = [] -%}
+          {%- for src in system_ca_certs | default([]) -%}
+            {%- set stem = (src | basename | regex_replace('(?i)\.(pem|crt|cer)$', '') | regex_replace('[^A-Za-z0-9._-]', '_')) -%}
+            {%- set _ = out.append([src, '/usr/local/share/ca-certificates/sre-ca-' ~ stem ~ '.crt']) -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: Assert system_ca_certs map to unique destination filenames
+      ansible.builtin.assert:
+        that:
+          - (_system_ca_pairs | map('last') | unique | list | length) == (_system_ca_pairs | length)
+        fail_msg: "Duplicate destination filenames in system_ca_certs: {{ _system_ca_pairs | map('last') | list }}."
+
+    - name: Install extra root CAs into host trust store
+      ansible.builtin.copy:
+        src: "{{ item.0 }}"
+        dest: "{{ item.1 }}"
+        owner: root
+        group: root
+        mode: '0644'
+      loop: "{{ _system_ca_pairs }}"
+      loop_control:
+        label: "{{ item.1 | basename }}"
+      register: system_ca_installed
+
+    - name: Find managed extra root CAs currently installed
+      ansible.builtin.find:
+        paths: /usr/local/share/ca-certificates
+        patterns: "sre-ca-*.crt"
+      register: system_ca_existing
+
+    - name: Prune managed extra root CAs no longer declared in system_ca_certs
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ system_ca_existing.files | default([]) }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+      register: system_ca_removed
+      when: item.path not in (_system_ca_pairs | map('last') | list)
+
+    - name: Refresh host CA bundle and reload inference gateway when CAs change
+      when: (system_ca_installed.changed | default(false)) or (system_ca_removed.changed | default(false))
+      block:
+        - name: Refresh host CA bundle
+          ansible.builtin.command:
+            cmd: update-ca-certificates --fresh
+          changed_when: true
+
+        - name: Check if inference gateway is active
+          ansible.builtin.command:
+            cmd: "systemctl is-active {{ inference_gateway_service_name | default('inference-gateway') }}"
+          register: _system_ca_gw_active
+          changed_when: false
+          failed_when: false
+          when: inference_gateway_enabled | default(true)
+
+        - name: Restart inference gateway after CA trust update
+          ansible.builtin.systemd_service:
+            name: "{{ inference_gateway_service_name | default('inference-gateway') }}"
+            state: restarted
+          when:
+            - inference_gateway_enabled | default(true)
+            - (_system_ca_gw_active.rc | default(1)) == 0

@@ -1,2 +1,4 @@
 ---
 essential_packages_extra: []
+# Extra root CA files on control node added to host trust store (used by LiteLLM and msb).
+system_ca_certs: []

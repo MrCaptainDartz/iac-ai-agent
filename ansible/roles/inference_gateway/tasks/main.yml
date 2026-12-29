@@ -53,7 +53,7 @@
   block:
     - name: Install litellm[proxy]
       ansible.builtin.command:
-        cmd: "sh -c 'umask 027 && uv pip install --python {{ inference_gateway_venv_dir }}/bin/python \"litellm[proxy]=={{ inference_gateway_version }}\"'"
+        cmd: "sh -c 'umask 027 && uv pip install --no-cache --python {{ inference_gateway_venv_dir }}/bin/python \"litellm[proxy]=={{ inference_gateway_version }}\"'"
       environment:
         PATH: "/usr/local/bin:{{ ansible_facts['env']['PATH'] | default('/usr/bin:/bin') }}"
       register: inference_gateway_installed

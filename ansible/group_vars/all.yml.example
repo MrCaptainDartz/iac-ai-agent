@@ -8,6 +8,9 @@ ssh_allow_tcp_forwarding: false
 system_timezone_value: "Etc/UTC"
 system_reboot_on_kernel_update: true
 essential_packages_extra: []
+# Extra root CAs on control node added to host trust store (trusted by LiteLLM and msb).
+system_ca_certs: []
+#  - "{{ inventory_dir }}/../files/internal-ca.pem"
 
 # Inference (Ollama + LiteLLM loopback gateway)
 ollama_enabled: true
@@ -16,7 +19,7 @@ ollama_models:
   - qwen3-embedding:0.6b
 
 inference_gateway_enabled: true
-inference_gateway_version: "1.113.5"
+inference_gateway_version: "1.115.1"
 inference_gateway_port: 4000
 inference_gateway_upstream_url: "http://127.0.0.1:11434"
 inference_gateway_models:
@@ -61,7 +64,7 @@ git_broker_forges: []
 # Persistent SRE KVM microVM (microsandbox / msb)
 sre_sandbox_enabled: true
 sre_sandbox_name: "sre-agent"
-sre_sandbox_msb_version: "0.8.5"
+sre_sandbox_msb_version: "0.8.7"
 sre_sandbox_cpus: 4
 sre_sandbox_memory_mb: 4096
 sre_sandbox_root_disk_gb: 16
@@ -87,9 +90,6 @@ sre_sandbox_allow_hosts: []
 
 # Enable when any declared forge/observability host resolves to RFC1918 space
 sre_sandbox_allow_private_dns: false
-
-# Optional internal root CA (PEM on control node) trusted by host & msb TLS interception
-sre_internal_ca_src: ""
 
 # Optional Alertmanager webhook bridge (LAN ingress -> loopback into microVM)
 webhook_bridge_enabled: false

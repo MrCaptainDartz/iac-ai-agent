@@ -52,7 +52,7 @@ Place your local credentials (gitignored) under `ansible/files/`:
 - `ansible/files/k8s-broker.kubeconfig`
 - `ansible/files/git-broker.token` (and/or `github.token`)
 - `ansible/files/grafana.token` (Grafana Viewer Service Account)
-- `ansible/files/internal-ca.pem` (optional internal root CA)
+- `ansible/files/internal-ca.pem` (optional internal root CA, declared in `system_ca_certs`)
 
 ### 3. Deploy & Audit
 

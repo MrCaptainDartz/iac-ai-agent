@@ -5,7 +5,7 @@ model_list:
 {% set parts = model.model.split('/', 1) %}
 {% set provider_prefix = parts[0] %}
 {% set is_ollama_chat = (provider_prefix == 'ollama_chat' and parts | length > 1) %}
-{% set forward_reasoning = is_ollama_chat or (provider_prefix == 'openai' and (model.reasoning | default(true))) %}
+{% set forward_reasoning = is_ollama_chat or (provider_prefix in ['openai', 'litellm_proxy'] and (model.reasoning | default(true))) %}
 {% set has_api_key = (model.api_key | default('') | trim | length) > 0 %}
   - model_name: {{ model.alias }}
     litellm_params:
@@ -42,6 +42,7 @@ model_list:
 litellm_settings:
   drop_params: true
   turn_off_message_logging: true
+  ssl_verify: /etc/ssl/certs/ca-certificates.crt
 
 general_settings:
   # Loopback-only proxy with no admin DB; restrict exposed routes strictly to inference and liveness.
@@ -53,3 +54,12 @@ general_settings:
     - "/v1/embeddings"
     - "/v1/responses"
     - "/health/liveliness"
+{% if ollama_enabled | default(true) %}
+    - "/api/web_search"
+  # Loopback-only Ollama web_search pass-through (auth: false assumes no master key).
+  pass_through_endpoints:
+    - path: "/api/web_search"
+      target: "{{ inference_gateway_upstream_url | regex_replace('/v1/?$', '') | regex_replace('/$', '') }}/api/experimental/web_search"
+      methods: ["POST"]
+      auth: false
+{% endif %}
