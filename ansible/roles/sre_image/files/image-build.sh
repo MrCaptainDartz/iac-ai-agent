@@ -21,7 +21,7 @@ mkdir -p "$STATE"
 exec 9>"$LOCK_FILE"
 flock 9
 excl=""
-cleanup() { rm -f "$TAR"; [ -n "$excl" ] && rm -f "$excl"; }
+cleanup() { rm -f "$TAR"; [ -z "$excl" ] || rm -f "$excl"; }
 trap cleanup EXIT
 
 key="$(cd "$SRC" && sha256sum Dockerfile verify-tools.sh | sha256sum | awk '{print $1}')"

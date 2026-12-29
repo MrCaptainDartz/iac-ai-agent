@@ -1,16 +1,13 @@
 ---
-- name: Check if Ollama binary exists
-  ansible.builtin.stat:
-    path: /usr/local/bin/ollama
-  register: ollama_bin
-
 - name: Check installed Ollama version
   ansible.builtin.shell:
     executable: /bin/bash
-    cmd: "/usr/local/bin/ollama --version 2>&1 | grep -oE '[0-9]+\\.[0-9]+\\.[0-9]+([-.][0-9A-Za-z.]+)?' | head -n1 || true"
+    cmd: >-
+      [ -x /usr/local/bin/ollama ]
+      && /usr/local/bin/ollama --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?' | head -n1
+      || true
   register: ollama_installed_version
   changed_when: false
-  when: ollama_bin.stat.exists
 
 - name: Check latest Ollama release tag
   ansible.builtin.shell:
@@ -24,9 +21,8 @@
 
 - name: Install or upgrade Ollama to the latest release
   when: >-
-    (not ollama_bin.stat.exists)
-    or ((ollama_installed_version.stdout | default('') | trim != '')
-        and (ollama_latest_version.stdout | default('') | trim != '')
+    (ollama_installed_version.stdout | trim == '')
+    or ((ollama_latest_version.stdout | trim != '')
         and (ollama_installed_version.stdout | trim != ollama_latest_version.stdout | trim))
   block:
     - name: Create root-owned Ollama installer cache directory

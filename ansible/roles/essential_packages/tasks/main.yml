@@ -22,7 +22,7 @@
       if [ "$rc" -eq 0 ]; then
         echo "$out"
       elif [ "$rc" -eq 1 ] && [[ "$out" == *NOCHANGE:* ]]; then
-        exit 0
+        :
       else
         echo "$out" >&2
         exit "$rc"
@@ -30,7 +30,6 @@
       case "$fstype" in
         ext4) resize2fs "$src" 2>&1 ;;
         xfs)  xfs_growfs / 2>&1 ;;
-        *)    echo "unsupported root filesystem for online grow: $fstype" >&2; exit 1 ;;
       esac
   register: root_disk_grow
   changed_when: >-
